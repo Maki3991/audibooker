@@ -309,7 +309,7 @@ h2 {
   border-radius: 8px;
   display: grid;
   gap: 4px;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(4, 1fr);
   padding: 4px;
 }
 
@@ -669,6 +669,61 @@ h2 {
 .backup-summary span {
   color: var(--muted);
   font-size: 13px;
+}
+
+.storage-card {
+  background: #fbf7ee;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  display: grid;
+  gap: 10px;
+  margin-top: 14px;
+  padding: 14px;
+}
+
+.storage-row {
+  align-items: center;
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.storage-row span {
+  color: var(--muted);
+}
+
+.storage-row strong {
+  color: var(--green-dark);
+  font-size: 20px;
+}
+
+.storage-meter {
+  background: #e5dccf;
+  border-radius: 999px;
+  height: 8px;
+  overflow: hidden;
+}
+
+.storage-meter div {
+  background: var(--green);
+  height: 100%;
+}
+
+.data-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.danger-button {
+  background: var(--rose);
+  border-color: var(--rose);
+}
+
+.danger-button:hover {
+  background: #934848;
+  border-color: #934848;
 }
 
 .player {

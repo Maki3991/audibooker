@@ -1,6 +1,7 @@
 import {
   BarChart3,
   BookOpen,
+  Database,
   Download,
   FastForward,
   FileAudio,
@@ -11,6 +12,7 @@ import {
   Rewind,
   SkipBack,
   SkipForward,
+  Trash2,
   Upload,
 } from "lucide-react";
 import { type CSSProperties, type ChangeEvent, useEffect, useRef, useState } from "react";
@@ -131,6 +133,18 @@ const formatDurationText = (seconds = 0) => {
   if (h > 0) return `${h} 小时 ${m} 分钟`;
   if (m > 0) return `${m} 分钟 ${s} 秒`;
   return `${s} 秒`;
+};
+
+const formatBytes = (bytes = 0) => {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let value = bytes;
+  let unitIndex = 0;
+  while (value >= 1024 && unitIndex < units.length - 1) {
+    value /= 1024;
+    unitIndex += 1;
+  }
+  return `${value >= 10 || unitIndex === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[unitIndex]}`;
 };
 
 const hashString = (value: string) => {
@@ -291,6 +305,17 @@ const loadDirectoryHandle = async () => {
   return handle;
 };
 
+const clearDirectoryHandle = async () => {
+  const db = await openHandleDb();
+  await new Promise<void>((resolve, reject) => {
+    const transaction = db.transaction(HANDLE_STORE_NAME, "readwrite");
+    transaction.objectStore(HANDLE_STORE_NAME).delete(LAST_DIRECTORY_HANDLE_KEY);
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () => reject(transaction.error);
+  });
+  db.close();
+};
+
 const verifyDirectoryPermission = async (handle: any) => {
   if (!handle?.queryPermission || !handle?.requestPermission) return true;
   const options = { mode: "read" };
@@ -329,7 +354,8 @@ function App() {
   const [bookTitleInput, setBookTitleInput] = useState("");
   const [status, setStatus] = useState("选择一本有声书文件夹，开始听书。");
   const [isPlaying, setIsPlaying] = useState(false);
-  const [activePanel, setActivePanel] = useState<"library" | "stats" | "backup">("library");
+  const [activePanel, setActivePanel] = useState<"library" | "stats" | "backup" | "data">("library");
+  const [storageInfo, setStorageInfo] = useState<StorageEstimate | undefined>();
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const directoryInputRef = useRef<HTMLInputElement | null>(null);
@@ -339,6 +365,8 @@ function App() {
   const lastWallTimeRef = useRef(Date.now());
   const seekingRef = useRef(false);
   const pendingAutoplayRef = useRef(false);
+  const longPressTimerRef = useRef<ReturnType<typeof window.setTimeout> | null>(null);
+  const longPressTriggeredRef = useRef(false);
 
   const books = state.books;
   const selectedBook = books.find((book) => book.id === selectedBookId) || books[0];
@@ -351,6 +379,18 @@ function App() {
   useEffect(() => {
     saveState(state);
   }, [state]);
+
+  const refreshStorageEstimate = async () => {
+    if (!navigator.storage?.estimate) {
+      setStorageInfo(undefined);
+      return;
+    }
+    setStorageInfo(await navigator.storage.estimate());
+  };
+
+  useEffect(() => {
+    void refreshStorageEstimate();
+  }, []);
 
   useEffect(() => {
     directoryInputRef.current?.setAttribute("webkitdirectory", "");
@@ -748,6 +788,102 @@ function App() {
     setStateWith((current) => ({ ...current, playbackRate: rate }));
   };
 
+  const clearBookLongPress = () => {
+    if (longPressTimerRef.current) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  };
+
+  const deleteBook = (book: BookMeta) => {
+    const confirmed = window.confirm(`从书架删除《${book.title}》？\n\n这只会删除网页里的书架、进度和统计记录，不会删除你本地的音频文件。`);
+    if (!confirmed) return;
+
+    const remainingBooks = books.filter((item) => item.id !== book.id);
+    const nextSelectedBook = selectedBookId === book.id ? remainingBooks[0] : selectedBook;
+    if (selectedBookId === book.id) handlePause();
+
+    setSessionFiles((current) => {
+      const next = { ...current };
+      for (const track of book.tracks) delete next[track.id];
+      return next;
+    });
+
+    setStateWith((current) => {
+      const nextProgress = { ...current.progress };
+      delete nextProgress[book.id];
+
+      const nextStats = Object.fromEntries(
+        Object.entries(current.stats).flatMap(([day, stats]) => {
+          const nextBooks = { ...stats.books };
+          delete nextBooks[book.id];
+          const nextSeconds = Object.values(nextBooks).reduce((total, item) => total + item.seconds, 0);
+          if (nextSeconds <= 0) return [];
+          return [[day, { seconds: nextSeconds, books: nextBooks }]];
+        }),
+      );
+
+      return {
+        ...current,
+        books: current.books.filter((item) => item.id !== book.id),
+        progress: nextProgress,
+        stats: nextStats,
+        lastBookId: current.lastBookId === book.id ? remainingBooks[0]?.id : current.lastBookId,
+      };
+    });
+
+    setSelectedBookId(nextSelectedBook?.id);
+    setSelectedTrackId(nextSelectedBook ? chooseInitialTrack(state, nextSelectedBook) : undefined);
+    setStatus(`已从书架删除《${book.title}》。本地音频文件没有被删除。`);
+    void refreshStorageEstimate();
+  };
+
+  const startBookLongPress = (book: BookMeta) => {
+    clearBookLongPress();
+    longPressTriggeredRef.current = false;
+    longPressTimerRef.current = window.setTimeout(() => {
+      longPressTimerRef.current = null;
+      longPressTriggeredRef.current = true;
+      deleteBook(book);
+    }, 700);
+  };
+
+  const handleClearSiteCache = async () => {
+    try {
+      const cacheNames = "caches" in window ? await caches.keys() : [];
+      await Promise.all(cacheNames.map((name) => caches.delete(name)));
+      await refreshStorageEstimate();
+      setStatus(`已清理当前网站缓存${cacheNames.length ? `：${cacheNames.length} 项` : ""}。书架和听书记录仍保留。`);
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "清理当前网站缓存失败");
+    }
+  };
+
+  const handleForgetDirectory = async () => {
+    try {
+      await clearDirectoryHandle();
+      await refreshStorageEstimate();
+      setStatus("已清除上次书库的文件夹授权记录。下次需要重新选择文件夹。");
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "清除文件夹授权记录失败");
+    }
+  };
+
+  const handleResetAppData = async () => {
+    const confirmed = window.confirm("确定清空 Audibooker 的书架、进度和统计吗？\n\n这不会删除你本地的音频文件，但网页里的听书记录会被清空。");
+    if (!confirmed) return;
+
+    handlePause();
+    window.localStorage.removeItem(STORAGE_KEY);
+    await clearDirectoryHandle().catch(() => undefined);
+    setSessionFiles({});
+    setState(createEmptyState());
+    setSelectedBookId(undefined);
+    setSelectedTrackId(undefined);
+    setStatus("已清空网页里的书架、进度和统计。本地音频文件没有被删除。");
+    await refreshStorageEstimate();
+  };
+
   const handleProgressChange = (event: ChangeEvent<HTMLInputElement>) => {
     const nextTime = Number(event.target.value);
     if (!Number.isFinite(nextTime)) return;
@@ -880,6 +1016,9 @@ function App() {
     (total, [day, stats]) => (day.startsWith(`${statsYear}-`) ? total + stats.seconds : total),
     0,
   );
+  const storageUsage = storageInfo?.usage || 0;
+  const storageQuota = storageInfo?.quota || 0;
+  const storagePercent = storageQuota ? Math.min(100, (storageUsage / storageQuota) * 100) : 0;
   const heroStatus = reconnectNeeded
     ? `进度还在。请重新选择《${selectedBook?.title}》的文件夹，网页会自动接回上次章节。`
     : status;
@@ -995,6 +1134,14 @@ function App() {
             <Download size={18} />
             <span>备份</span>
           </button>
+          <button
+            className={activePanel === "data" ? "active" : ""}
+            type="button"
+            onClick={() => setActivePanel("data")}
+          >
+            <Database size={18} />
+            <span>数据</span>
+          </button>
         </nav>
 
         {activePanel === "library" && (
@@ -1015,9 +1162,22 @@ function App() {
                       type="button"
                       key={book.id}
                       onClick={() => {
+                        if (longPressTriggeredRef.current) {
+                          longPressTriggeredRef.current = false;
+                          return;
+                        }
                         setSelectedBookId(book.id);
                         setSelectedTrackId(chooseInitialTrack(state, book));
                       }}
+                      onContextMenu={(event) => {
+                        event.preventDefault();
+                        deleteBook(book);
+                      }}
+                      onTouchCancel={clearBookLongPress}
+                      onTouchEnd={clearBookLongPress}
+                      onTouchMove={clearBookLongPress}
+                      onTouchStart={() => startBookLongPress(book)}
+                      title="左键打开，右键或长按删除"
                     >
                       <span className="book-mark">{book.title.slice(0, 1).toUpperCase()}</span>
                       <span>
@@ -1209,6 +1369,63 @@ function App() {
                 <Download size={18} />
                 <span>导出 Markdown</span>
               </button>
+            </div>
+          </section>
+        )}
+
+        {activePanel === "data" && (
+          <section className="workspace">
+            <div className="panel">
+              <div className="section-heading">
+                <Database size={19} />
+                <h2>缓存与数据</h2>
+              </div>
+              <p className="muted">
+                这里清理的是 Audibooker 当前网站能控制的数据。浏览器或系统自己临时复制的音频缓存，可能仍需要在 Chrome 的网站设置里清理。
+              </p>
+              <div className="storage-card">
+                <div className="storage-row">
+                  <span>当前网站占用估算</span>
+                  <strong>{storageInfo ? formatBytes(storageUsage) : "不可用"}</strong>
+                </div>
+                <div className="storage-meter" aria-label="当前网站占用比例">
+                  <div style={{ width: `${storagePercent}%` }} />
+                </div>
+                <p className="muted">
+                  {storageInfo && storageQuota
+                    ? `浏览器给当前站点的可用上限约 ${formatBytes(storageQuota)}。`
+                    : "当前浏览器没有提供网站占用估算。"}
+                </p>
+              </div>
+              <div className="data-actions">
+                <button type="button" onClick={() => void refreshStorageEstimate()}>
+                  <RefreshCw size={18} />
+                  <span>刷新占用</span>
+                </button>
+                <button className="ghost-button" type="button" onClick={() => void handleClearSiteCache()}>
+                  <Trash2 size={18} />
+                  <span>清理网页缓存</span>
+                </button>
+                <button className="ghost-button" type="button" onClick={() => void handleForgetDirectory()}>
+                  <FolderOpen size={18} />
+                  <span>清除文件夹授权</span>
+                </button>
+              </div>
+            </div>
+            <div className="panel">
+              <div className="section-heading">
+                <Trash2 size={19} />
+                <h2>删除记录</h2>
+              </div>
+              <p className="muted">
+                电脑上可以右键书架里的书删除；手机上长按书名可以删除。删除只影响网页里的记录，不会删除本地音频文件。
+              </p>
+              <div className="data-actions">
+                <button className="danger-button" type="button" onClick={() => void handleResetAppData()}>
+                  <Trash2 size={18} />
+                  <span>清空书架与统计</span>
+                </button>
+              </div>
             </div>
           </section>
         )}
