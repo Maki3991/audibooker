@@ -26,6 +26,12 @@ body {
   margin: 0;
   min-width: 320px;
   min-height: 100vh;
+  overflow-x: hidden;
+}
+
+#root {
+  min-width: 0;
+  overflow-x: hidden;
 }
 
 button,
@@ -83,7 +89,9 @@ input:focus {
 
 .app-shell {
   min-height: 100vh;
-  padding-bottom: 196px;
+  min-width: 0;
+  overflow-x: hidden;
+  padding-bottom: 220px;
 }
 
 .topbar,
@@ -133,6 +141,7 @@ h2 {
 .content {
   display: grid;
   gap: 16px;
+  min-width: 0;
   padding: 0 20px 32px;
 }
 
@@ -142,6 +151,7 @@ h2 {
   border: 1px solid var(--line);
   border-radius: 8px;
   box-shadow: var(--shadow);
+  min-width: 0;
 }
 
 .hero-panel {
@@ -329,6 +339,38 @@ h2 {
   gap: 8px;
 }
 
+.track-list {
+  max-height: min(54vh, 520px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 6px;
+  scrollbar-color: #aeb8aa transparent;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+}
+
+.track-list::-webkit-scrollbar,
+.book-total-list::-webkit-scrollbar {
+  width: 10px;
+}
+
+.track-list::-webkit-scrollbar-track,
+.book-total-list::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.track-list::-webkit-scrollbar-thumb,
+.book-total-list::-webkit-scrollbar-thumb {
+  background: #bdc8b8;
+  border: 3px solid var(--paper);
+  border-radius: 999px;
+}
+
+.track-list::-webkit-scrollbar-thumb:hover,
+.book-total-list::-webkit-scrollbar-thumb:hover {
+  background: #95a58f;
+}
+
 .empty {
   color: var(--muted);
   line-height: 1.55;
@@ -411,55 +453,171 @@ h2 {
   background: var(--green);
 }
 
-.today-card {
-  background: #22312d;
-  border-radius: 8px;
-  color: #fffdf8;
-  margin-bottom: 12px;
-  min-height: 110px;
-  padding: 18px;
+.stats-page {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
 }
 
-.today-card strong {
-  display: block;
+.stats-overview {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  min-width: 0;
+}
+
+.metric-card {
+  box-shadow: none;
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  min-height: 150px;
+}
+
+.metric-card > span {
+  color: var(--green-dark);
+  font-size: 13px;
+  font-weight: 800;
+}
+
+.metric-card > strong {
   font-size: 30px;
-  line-height: 1.1;
-  margin-bottom: 10px;
+  line-height: 1.08;
 }
 
-.today-card span {
-  color: #dacfc1;
+.metric-card small {
+  color: var(--muted);
+  line-height: 1.45;
 }
 
-.stats-row {
+.book-total-card {
+  align-content: start;
+}
+
+.book-total-list {
+  display: grid;
+  gap: 8px;
+  max-height: 96px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 6px;
+  scrollbar-color: #aeb8aa transparent;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+}
+
+.book-total-row {
   align-items: center;
   background: #fbf7ee;
   border: 1px solid var(--line);
   border-radius: 8px;
-  display: flex;
-  justify-content: space-between;
-  min-height: 48px;
-  padding: 10px 12px;
-}
-
-.stats-row strong {
-  color: var(--green-dark);
-}
-
-.heatmap {
   display: grid;
-  gap: 5px;
-  grid-template-columns: repeat(7, 18px);
-  margin-bottom: 14px;
+  gap: 8px;
+  grid-template-columns: minmax(0, 1fr) auto;
+  min-height: 38px;
+  padding: 8px 10px;
 }
 
-.heat-cell,
+.book-total-row span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.book-total-row strong {
+  color: var(--green-dark);
+  font-size: 14px;
+}
+
+.year-panel {
+  box-shadow: none;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.year-heatmap-scroll {
+  max-width: 100%;
+  margin-top: 14px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  padding-bottom: 8px;
+  scrollbar-color: #aeb8aa transparent;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  touch-action: pan-x;
+  width: 100%;
+}
+
+.year-heatmap-scroll::-webkit-scrollbar {
+  height: 10px;
+}
+
+.year-heatmap-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.year-heatmap-scroll::-webkit-scrollbar-thumb {
+  background: #bdc8b8;
+  border: 3px solid var(--paper);
+  border-radius: 999px;
+}
+
+.year-heatmap-scroll::-webkit-scrollbar-thumb:hover {
+  background: #95a58f;
+}
+
+.year-months {
+  display: grid;
+  gap: 4px;
+  margin-left: 28px;
+  min-width: max-content;
+}
+
+.year-months span {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.year-heatmap-body {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+  min-width: max-content;
+}
+
+.weekday-labels {
+  color: var(--muted);
+  display: grid;
+  flex: 0 0 20px;
+  font-size: 12px;
+  gap: 4px;
+  grid-template-rows: repeat(7, 14px);
+  line-height: 14px;
+  text-align: right;
+}
+
+.year-heatmap-grid {
+  display: grid;
+  gap: 4px;
+  grid-auto-flow: column;
+  grid-template-rows: repeat(7, 14px);
+}
+
+.year-heat-cell,
 .legend-cell {
   border: 1px solid rgba(34, 49, 45, 0.08);
   border-radius: 4px;
   display: block;
-  height: 18px;
-  width: 18px;
+  height: 14px;
+  width: 14px;
+}
+
+.year-heat-cell.outside {
+  border-color: transparent;
 }
 
 .legend {
@@ -484,25 +642,6 @@ h2 {
 
 .legend-cell.four {
   background: #2f6848;
-}
-
-.check-row {
-  align-items: center;
-  background: #fbf7ee;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  cursor: pointer;
-  display: flex;
-  gap: 10px;
-  min-height: 48px;
-  padding: 10px 12px;
-}
-
-.check-row input {
-  accent-color: var(--green);
-  height: 18px;
-  min-height: 18px;
-  width: 18px;
 }
 
 .backup-summary {
@@ -603,16 +742,72 @@ h2 {
   color: #fff;
 }
 
-.progress-line {
-  background: #ddd6ca;
-  border-radius: 999px;
-  height: 6px;
-  overflow: hidden;
+.progress-row {
+  align-items: center;
+  display: grid;
+  gap: 8px;
+  grid-template-columns: 48px minmax(0, 1fr) 48px;
 }
 
-.progress-line div {
-  background: var(--green);
-  height: 100%;
+.progress-time {
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.progress-slider {
+  --progress-percent: 0%;
+  appearance: none;
+  background: linear-gradient(to right, var(--green) var(--progress-percent), #ddd6ca var(--progress-percent));
+  border: 0;
+  border-radius: 999px;
+  cursor: pointer;
+  height: 20px;
+  min-height: 20px;
+  padding: 0;
+}
+
+.progress-slider:focus {
+  border-color: transparent;
+  outline: 3px solid rgba(79, 143, 97, 0.2);
+}
+
+.progress-slider:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.progress-slider::-webkit-slider-runnable-track {
+  background: transparent;
+  border-radius: 999px;
+  height: 6px;
+}
+
+.progress-slider::-webkit-slider-thumb {
+  appearance: none;
+  background: var(--green-dark);
+  border: 2px solid #fffdf8;
+  border-radius: 999px;
+  box-shadow: 0 2px 8px rgba(34, 49, 45, 0.25);
+  height: 18px;
+  margin-top: -6px;
+  width: 18px;
+}
+
+.progress-slider::-moz-range-track {
+  background: transparent;
+  border-radius: 999px;
+  height: 6px;
+}
+
+.progress-slider::-moz-range-thumb {
+  background: var(--green-dark);
+  border: 2px solid #fffdf8;
+  border-radius: 999px;
+  box-shadow: 0 2px 8px rgba(34, 49, 45, 0.25);
+  height: 18px;
+  width: 18px;
 }
 
 .player-warning {
@@ -634,6 +829,7 @@ h2 {
 
   .hero-panel,
   .import-grid,
+  .stats-overview,
   .workspace {
     grid-template-columns: 1fr;
   }
@@ -660,6 +856,10 @@ h2 {
   .player {
     border-radius: 8px 8px 0 0;
     width: 100%;
+  }
+
+  .metric-card {
+    min-height: 120px;
   }
 }
 
@@ -703,5 +903,9 @@ h2 {
   .player-controls .play-button {
     height: 46px;
     width: 46px;
+  }
+
+  .progress-row {
+    grid-template-columns: 42px minmax(0, 1fr) 42px;
   }
 }

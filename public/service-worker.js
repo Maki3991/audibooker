@@ -1,4 +1,4 @@
-const CACHE_NAME = "audibooker-mvp-v026";
+const CACHE_NAME = "audibooker-mvp-v030";
 const APP_SHELL = ["/", "/index.html", "/manifest.webmanifest", "/icon.svg"];
 
 self.addEventListener("install", (event) => {

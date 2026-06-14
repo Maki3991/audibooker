@@ -13,7 +13,7 @@ import {
   SkipForward,
   Upload,
 } from "lucide-react";
-import { ChangeEvent, useEffect, useRef, useState } from "react";
+import { type CSSProperties, type ChangeEvent, useEffect, useRef, useState } from "react";
 
 type TrackMeta = {
   id: string;
@@ -152,6 +152,8 @@ const isAudioFile = (file: File) => {
   return AUDIO_EXTENSIONS.has(getExtension(file.name));
 };
 
+const isAudioFileName = (fileName: string) => AUDIO_EXTENSIONS.has(getExtension(fileName));
+
 const normalizePath = (file: File, fallbackRoot?: string) => {
   const relativePath = (file as File & { webkitRelativePath?: string }).webkitRelativePath;
   if (relativePath) return relativePath;
@@ -201,15 +203,50 @@ const exportFile = (fileName: string, content: string, type = "text/markdown;cha
   URL.revokeObjectURL(url);
 };
 
-const getRecentDays = (count: number) => {
-  const days: string[] = [];
-  const base = new Date();
-  for (let i = count - 1; i >= 0; i -= 1) {
-    const date = new Date(base);
-    date.setDate(base.getDate() - i);
-    days.push(todayKey(date));
+type CalendarDay = {
+  key: string;
+  inYear: boolean;
+  month: number;
+};
+
+const MONTH_LABELS = ["1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月", "12月"];
+
+const getMondayBasedDay = (date: Date) => (date.getDay() + 6) % 7;
+
+const getYearCalendar = (year: number) => {
+  const firstDay = new Date(year, 0, 1);
+  const firstGridDay = new Date(firstDay);
+  firstGridDay.setDate(firstDay.getDate() - getMondayBasedDay(firstDay));
+
+  const lastDay = new Date(year, 11, 31);
+  const lastGridDay = new Date(lastDay);
+  lastGridDay.setDate(lastDay.getDate() + (6 - getMondayBasedDay(lastDay)));
+
+  const weeks: CalendarDay[][] = [];
+  const monthLabels: Array<{ month: number; weekIndex: number }> = [];
+  const seenMonths = new Set<number>();
+  const current = new Date(firstGridDay);
+
+  while (current <= lastGridDay) {
+    const week: CalendarDay[] = [];
+    for (let i = 0; i < 7; i += 1) {
+      const inYear = current.getFullYear() === year;
+      const month = current.getMonth();
+      if (inYear && !seenMonths.has(month)) {
+        monthLabels.push({ month, weekIndex: weeks.length });
+        seenMonths.add(month);
+      }
+      week.push({
+        key: todayKey(current),
+        inYear,
+        month,
+      });
+      current.setDate(current.getDate() + 1);
+    }
+    weeks.push(week);
   }
-  return days;
+
+  return { weeks, monthLabels };
 };
 
 const getHeatColor = (seconds: number) => {
@@ -267,6 +304,7 @@ const collectFilesFromDirectoryHandle = async (dirHandle: any) => {
   const walk = async (directoryHandle: any, prefix: string) => {
     for await (const [name, handle] of directoryHandle.entries()) {
       if (handle.kind === "file") {
+        if (!isAudioFileName(name)) continue;
         const file = await handle.getFile();
         Object.defineProperty(file, "webkitRelativePath", {
           value: `${dirHandle.name}/${prefix}${name}`,
@@ -710,6 +748,23 @@ function App() {
     setStateWith((current) => ({ ...current, playbackRate: rate }));
   };
 
+  const handleProgressChange = (event: ChangeEvent<HTMLInputElement>) => {
+    const nextTime = Number(event.target.value);
+    if (!Number.isFinite(nextTime)) return;
+
+    const audio = audioRef.current;
+    const duration = audio && Number.isFinite(audio.duration)
+      ? audio.duration
+      : selectedProgress?.duration || selectedTrack?.duration;
+
+    if (audio) {
+      audio.currentTime = nextTime;
+      lastMediaTimeRef.current = nextTime;
+      lastWallTimeRef.current = Date.now();
+    }
+    updateProgress(nextTime, duration);
+  };
+
   const buildMarkdown = () => {
     const day = todayKey();
     const sortedDays = Object.keys(state.stats).sort();
@@ -804,11 +859,27 @@ function App() {
 
   const allTimeSeconds = Object.values(state.stats).reduce((total, day) => total + day.seconds, 0);
   const selectedProgress = getTrackProgress(state, selectedBook?.id, selectedTrack?.id);
+  const selectedTrackDuration = selectedProgress?.duration || selectedTrack?.duration || 0;
+  const selectedTrackTime = selectedTrackDuration ? Math.min(selectedProgress?.currentTime || 0, selectedTrackDuration) : 0;
+  const progressPercent = selectedTrackDuration ? Math.min(100, (selectedTrackTime / selectedTrackDuration) * 100) : 0;
   const bookProgress = getBookProgress(state, selectedBook?.id);
   const completedCount = selectedBook
     ? selectedBook.tracks.filter((track) => state.progress[selectedBook.id]?.tracks[track.id]?.completed).length
     : 0;
-  const heatDays = getRecentDays(35);
+  const recordedDays = Object.values(state.stats).filter((day) => day.seconds > 0).length;
+  const bookTotals = books
+    .map((book) => ({
+      id: book.id,
+      title: book.title,
+      seconds: getBookTotalSeconds(book.id),
+    }))
+    .sort((a, b) => b.seconds - a.seconds || collator.compare(a.title, b.title));
+  const statsYear = new Date().getFullYear();
+  const yearCalendar = getYearCalendar(statsYear);
+  const yearSeconds = Object.entries(state.stats).reduce(
+    (total, [day, stats]) => (day.startsWith(`${statsYear}-`) ? total + stats.seconds : total),
+    0,
+  );
   const heroStatus = reconnectNeeded
     ? `进度还在。请重新选择《${selectedBook?.title}》的文件夹，网页会自动接回上次章节。`
     : status;
@@ -1025,41 +1096,73 @@ function App() {
         )}
 
         {activePanel === "stats" && (
-          <section className="workspace">
-            <div className="panel">
-              <div className="section-heading">
-                <BarChart3 size={19} />
-                <h2>今日统计</h2>
-              </div>
-              <div className="today-card">
+          <section className="stats-page">
+            <div className="stats-overview">
+              <article className="panel metric-card">
+                <span>今日时长</span>
                 <strong>{formatDurationText(todayStats?.seconds || 0)}</strong>
-                <span>{todayKey()}</span>
-              </div>
-              <div className="stats-list">
-                {!todayStats && <p className="empty">播放后会开始累计今日时长。</p>}
-                {todayStats &&
-                  Object.entries(todayStats.books).map(([bookId, book]) => (
-                    <div className="stats-row" key={bookId}>
+                <small>{todayStats ? `今天听了 ${Object.keys(todayStats.books).length} 本书` : "播放后开始累计"}</small>
+              </article>
+              <article className="panel metric-card">
+                <span>总共时长</span>
+                <strong>{formatDurationText(allTimeSeconds)}</strong>
+                <small>共记录 {recordedDays} 天</small>
+              </article>
+              <article className="panel metric-card book-total-card">
+                <span>每本书时长</span>
+                <div className="book-total-list">
+                  {bookTotals.length === 0 && <small>听书后会显示每本书累计时长</small>}
+                  {bookTotals.map((book) => (
+                    <div className="book-total-row" key={book.id}>
                       <span>{book.title}</span>
                       <strong>{formatDurationText(book.seconds)}</strong>
                     </div>
                   ))}
-              </div>
+                </div>
+              </article>
             </div>
-            <div className="panel">
+
+            <div className="panel year-panel">
               <div className="section-heading">
                 <BarChart3 size={19} />
-                <h2>最近 35 天</h2>
+                <h2>{statsYear} 听书热力图</h2>
               </div>
-              <div className="heatmap">
-                {heatDays.map((day) => (
-                  <span
-                    key={day}
-                    className="heat-cell"
-                    title={`${day} ${formatDurationText(state.stats[day]?.seconds || 0)}`}
-                    style={{ background: getHeatColor(state.stats[day]?.seconds || 0) }}
-                  />
-                ))}
+              <p className="muted">{statsYear} 年累计 {formatDurationText(yearSeconds)}，每个格子代表一天。</p>
+              <div className="year-heatmap-scroll">
+                <div className="year-months" style={{ gridTemplateColumns: `repeat(${yearCalendar.weeks.length}, 14px)` }}>
+                  {yearCalendar.monthLabels.map((label) => (
+                    <span key={label.month} style={{ gridColumn: `${label.weekIndex + 1} / span 4` }}>
+                      {MONTH_LABELS[label.month]}
+                    </span>
+                  ))}
+                </div>
+                <div className="year-heatmap-body">
+                  <div className="weekday-labels" aria-hidden="true">
+                    <span>一</span>
+                    <span />
+                    <span>三</span>
+                    <span />
+                    <span>五</span>
+                    <span />
+                    <span />
+                  </div>
+                  <div className="year-heatmap-grid" style={{ gridTemplateColumns: `repeat(${yearCalendar.weeks.length}, 14px)` }}>
+                    {yearCalendar.weeks.flatMap((week, weekIndex) =>
+                      week.map((day, dayIndex) => {
+                        const seconds = state.stats[day.key]?.seconds || 0;
+                        return (
+                          <span
+                            aria-label={`${day.key} ${formatDurationText(seconds)}`}
+                            className={day.inYear ? "year-heat-cell" : "year-heat-cell outside"}
+                            key={`${weekIndex}-${dayIndex}`}
+                            style={{ background: day.inYear ? getHeatColor(seconds) : "transparent" }}
+                            title={day.inYear ? `${day.key} ${formatDurationText(seconds)}` : ""}
+                          />
+                        );
+                      }),
+                    )}
+                  </div>
+                </div>
               </div>
               <div className="legend">
                 <span>少</span>
@@ -1166,16 +1269,21 @@ function App() {
           ))}
         </div>
         {selectedTrack && (
-          <div className="progress-line">
-            <div
-              style={{
-                width: `${
-                  selectedProgress?.duration
-                    ? Math.min(100, ((selectedProgress.currentTime || 0) / selectedProgress.duration) * 100)
-                    : 0
-                }%`,
-              }}
+          <div className="progress-row">
+            <span className="progress-time">{formatClock(selectedTrackTime)}</span>
+            <input
+              aria-label="播放进度"
+              className="progress-slider"
+              disabled={!selectedFile || !selectedTrackDuration}
+              max={selectedTrackDuration || 0}
+              min="0"
+              onChange={handleProgressChange}
+              step="1"
+              style={{ "--progress-percent": `${progressPercent}%` } as CSSProperties}
+              type="range"
+              value={selectedTrackTime}
             />
+            <span className="progress-time">{formatClock(selectedTrackDuration)}</span>
           </div>
         )}
         {selectedBook && bookProgress?.currentTrackId && !selectedFile && (
