@@ -1,0 +1,1189 @@
+import {
+  BarChart3,
+  BookOpen,
+  Download,
+  FastForward,
+  FileAudio,
+  FolderOpen,
+  Pause,
+  Play,
+  RefreshCw,
+  Rewind,
+  SkipBack,
+  SkipForward,
+  Upload,
+} from "lucide-react";
+import { ChangeEvent, useEffect, useRef, useState } from "react";
+
+type TrackMeta = {
+  id: string;
+  name: string;
+  path: string;
+  size: number;
+  lastModified: number;
+  duration?: number;
+};
+
+type BookMeta = {
+  id: string;
+  title: string;
+  importedAt: string;
+  tracks: TrackMeta[];
+};
+
+type TrackProgress = {
+  currentTime: number;
+  duration?: number;
+  completed?: boolean;
+  updatedAt: string;
+};
+
+type BookProgress = {
+  currentTrackId?: string;
+  tracks: Record<string, TrackProgress>;
+};
+
+type TrackStats = {
+  name: string;
+  seconds: number;
+};
+
+type BookStats = {
+  title: string;
+  seconds: number;
+  tracks: Record<string, TrackStats>;
+};
+
+type DayStats = {
+  seconds: number;
+  books: Record<string, BookStats>;
+};
+
+type Checklist = Record<string, boolean>;
+
+type SavedState = {
+  books: BookMeta[];
+  progress: Record<string, BookProgress>;
+  stats: Record<string, DayStats>;
+  checklist: Checklist;
+  lastBookId?: string;
+  playbackRate: number;
+};
+
+type SessionFiles = Record<string, File>;
+
+const STORAGE_KEY = "audibooker-lab-state-v1";
+const HANDLE_DB_NAME = "audibooker-handles";
+const HANDLE_STORE_NAME = "handles";
+const LAST_DIRECTORY_HANDLE_KEY = "last-directory";
+
+const AUDIO_EXTENSIONS = new Set(["mp3", "m4a", "m4b", "aac", "flac", "wav", "ogg", "opus", "webm"]);
+
+const collator = new Intl.Collator("zh-CN", {
+  numeric: true,
+  sensitivity: "base",
+});
+
+const createEmptyState = (): SavedState => ({
+  books: [],
+  progress: {},
+  stats: {},
+  checklist: {},
+  playbackRate: 1,
+});
+
+const loadState = (): SavedState => {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return createEmptyState();
+    return { ...createEmptyState(), ...JSON.parse(raw) };
+  } catch {
+    return createEmptyState();
+  }
+};
+
+const saveState = (state: SavedState) => {
+  window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+};
+
+const todayKey = (date = new Date()) => {
+  const year = date.getFullYear();
+  const month = `${date.getMonth() + 1}`.padStart(2, "0");
+  const day = `${date.getDate()}`.padStart(2, "0");
+  return `${year}-${month}-${day}`;
+};
+
+const formatClock = (seconds = 0) => {
+  if (!Number.isFinite(seconds) || seconds < 0) return "00:00";
+  const total = Math.floor(seconds);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) return `${h}:${`${m}`.padStart(2, "0")}:${`${s}`.padStart(2, "0")}`;
+  return `${m}:${`${s}`.padStart(2, "0")}`;
+};
+
+const formatDurationText = (seconds = 0) => {
+  const total = Math.round(seconds);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) return `${h} 小时 ${m} 分钟`;
+  if (m > 0) return `${m} 分钟 ${s} 秒`;
+  return `${s} 秒`;
+};
+
+const hashString = (value: string) => {
+  let hash = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    hash = (hash << 5) - hash + value.charCodeAt(i);
+    hash |= 0;
+  }
+  return Math.abs(hash).toString(36);
+};
+
+const getExtension = (fileName: string) => {
+  const part = fileName.split(".").pop();
+  return part ? part.toLowerCase() : "";
+};
+
+const isAudioFile = (file: File) => {
+  if (file.type.startsWith("audio/")) return true;
+  return AUDIO_EXTENSIONS.has(getExtension(file.name));
+};
+
+const normalizePath = (file: File, fallbackRoot?: string) => {
+  const relativePath = (file as File & { webkitRelativePath?: string }).webkitRelativePath;
+  if (relativePath) return relativePath;
+  return fallbackRoot ? `${fallbackRoot}/${file.name}` : file.name;
+};
+
+const rootNameFromPath = (path: string, fallback: string) => {
+  const parts = path.split("/").filter(Boolean);
+  return parts.length > 1 ? parts[0] : fallback;
+};
+
+const trackNameFromPath = (path: string) => {
+  const parts = path.split("/").filter(Boolean);
+  return parts[parts.length - 1] || path;
+};
+
+const buildTrackId = (bookTitle: string, path: string, file: File) =>
+  `track-${hashString(`${bookTitle}|${path}|${file.size}|${file.lastModified}`)}`;
+
+const buildBookId = (title: string) => `book-${hashString(title)}`;
+
+const getTrackProgress = (state: SavedState, bookId?: string, trackId?: string) => {
+  if (!bookId || !trackId) return undefined;
+  return state.progress[bookId]?.tracks[trackId];
+};
+
+const getBookProgress = (state: SavedState, bookId?: string) => {
+  if (!bookId) return undefined;
+  return state.progress[bookId];
+};
+
+const chooseInitialTrack = (state: SavedState, book: BookMeta) => {
+  const savedTrackId = state.progress[book.id]?.currentTrackId;
+  if (savedTrackId && book.tracks.some((track) => track.id === savedTrackId)) return savedTrackId;
+  return book.tracks[0]?.id;
+};
+
+const exportFile = (fileName: string, content: string, type = "text/markdown;charset=utf-8") => {
+  const blob = new Blob([content], { type });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = fileName;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+};
+
+const getRecentDays = (count: number) => {
+  const days: string[] = [];
+  const base = new Date();
+  for (let i = count - 1; i >= 0; i -= 1) {
+    const date = new Date(base);
+    date.setDate(base.getDate() - i);
+    days.push(todayKey(date));
+  }
+  return days;
+};
+
+const getHeatColor = (seconds: number) => {
+  const minutes = seconds / 60;
+  if (minutes <= 0) return "#e2ded5";
+  if (minutes < 15) return "#b9d8bd";
+  if (minutes < 30) return "#79b583";
+  if (minutes < 60) return "#4f8f61";
+  return "#2f6848";
+};
+
+const openHandleDb = () =>
+  new Promise<IDBDatabase>((resolve, reject) => {
+    const request = indexedDB.open(HANDLE_DB_NAME, 1);
+    request.onupgradeneeded = () => {
+      request.result.createObjectStore(HANDLE_STORE_NAME);
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+
+const saveDirectoryHandle = async (handle: unknown) => {
+  const db = await openHandleDb();
+  await new Promise<void>((resolve, reject) => {
+    const transaction = db.transaction(HANDLE_STORE_NAME, "readwrite");
+    transaction.objectStore(HANDLE_STORE_NAME).put(handle, LAST_DIRECTORY_HANDLE_KEY);
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () => reject(transaction.error);
+  });
+  db.close();
+};
+
+const loadDirectoryHandle = async () => {
+  const db = await openHandleDb();
+  const handle = await new Promise<any>((resolve, reject) => {
+    const transaction = db.transaction(HANDLE_STORE_NAME, "readonly");
+    const request = transaction.objectStore(HANDLE_STORE_NAME).get(LAST_DIRECTORY_HANDLE_KEY);
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  db.close();
+  return handle;
+};
+
+const verifyDirectoryPermission = async (handle: any) => {
+  if (!handle?.queryPermission || !handle?.requestPermission) return true;
+  const options = { mode: "read" };
+  if ((await handle.queryPermission(options)) === "granted") return true;
+  return (await handle.requestPermission(options)) === "granted";
+};
+
+const collectFilesFromDirectoryHandle = async (dirHandle: any) => {
+  const files: File[] = [];
+
+  const walk = async (directoryHandle: any, prefix: string) => {
+    for await (const [name, handle] of directoryHandle.entries()) {
+      if (handle.kind === "file") {
+        const file = await handle.getFile();
+        Object.defineProperty(file, "webkitRelativePath", {
+          value: `${dirHandle.name}/${prefix}${name}`,
+          configurable: true,
+        });
+        files.push(file);
+      } else if (handle.kind === "directory") {
+        await walk(handle, `${prefix}${name}/`);
+      }
+    }
+  };
+
+  await walk(dirHandle, "");
+  return files;
+};
+
+function App() {
+  const [state, setState] = useState<SavedState>(() => loadState());
+  const [sessionFiles, setSessionFiles] = useState<SessionFiles>({});
+  const [selectedBookId, setSelectedBookId] = useState<string | undefined>(() => loadState().lastBookId);
+  const [selectedTrackId, setSelectedTrackId] = useState<string | undefined>();
+  const [bookTitleInput, setBookTitleInput] = useState("");
+  const [status, setStatus] = useState("选择一本有声书文件夹，开始听书。");
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [activePanel, setActivePanel] = useState<"library" | "stats" | "backup">("library");
+
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const directoryInputRef = useRef<HTMLInputElement | null>(null);
+  const multiInputRef = useRef<HTMLInputElement | null>(null);
+  const objectUrlRef = useRef<string | null>(null);
+  const lastMediaTimeRef = useRef(0);
+  const lastWallTimeRef = useRef(Date.now());
+  const seekingRef = useRef(false);
+  const pendingAutoplayRef = useRef(false);
+
+  const books = state.books;
+  const selectedBook = books.find((book) => book.id === selectedBookId) || books[0];
+  const selectedTrack = selectedBook?.tracks.find((track) => track.id === selectedTrackId) || selectedBook?.tracks[0];
+  const selectedFile = selectedTrack ? sessionFiles[selectedTrack.id] : undefined;
+  const todayStats = state.stats[todayKey()];
+  const importedTrackCount = Object.keys(sessionFiles).length;
+  const reconnectNeeded = Boolean(selectedBook && selectedTrack && !selectedFile);
+
+  useEffect(() => {
+    saveState(state);
+  }, [state]);
+
+  useEffect(() => {
+    directoryInputRef.current?.setAttribute("webkitdirectory", "");
+    directoryInputRef.current?.setAttribute("directory", "");
+  }, []);
+
+  useEffect(() => {
+    if (!selectedBook) return;
+    const trackId = chooseInitialTrack(state, selectedBook);
+    if (!selectedTrackId || !selectedBook.tracks.some((track) => track.id === selectedTrackId)) {
+      setSelectedTrackId(trackId);
+    }
+  }, [selectedBook, selectedTrackId, state]);
+
+  useEffect(() => {
+    if (!audioRef.current) return;
+    const audio = audioRef.current;
+
+    if (objectUrlRef.current) {
+      URL.revokeObjectURL(objectUrlRef.current);
+      objectUrlRef.current = null;
+    }
+
+    if (!selectedFile || !selectedBook || !selectedTrack) {
+      audio.removeAttribute("src");
+      audio.load();
+      setIsPlaying(false);
+      return;
+    }
+
+    const url = URL.createObjectURL(selectedFile);
+    objectUrlRef.current = url;
+    audio.src = url;
+    audio.playbackRate = state.playbackRate;
+    const progress = getTrackProgress(state, selectedBook.id, selectedTrack.id);
+    if (progress?.currentTime) {
+      audio.currentTime = progress.currentTime;
+    }
+    audio.load();
+    setStatus(`已载入：${selectedTrack.name}`);
+
+    return () => {
+      if (objectUrlRef.current) {
+        URL.revokeObjectURL(objectUrlRef.current);
+        objectUrlRef.current = null;
+      }
+    };
+  }, [selectedBook?.id, selectedFile, selectedTrack?.id]);
+
+  useEffect(() => {
+    if (!pendingAutoplayRef.current || !selectedFile) return;
+    pendingAutoplayRef.current = false;
+    window.setTimeout(() => void handlePlay(), 80);
+  }, [selectedFile, selectedTrack?.id]);
+
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio || !selectedBook || !selectedTrack) return;
+    audio.playbackRate = state.playbackRate;
+    if (!("mediaSession" in navigator)) return;
+
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: selectedTrack.name,
+      artist: selectedBook.title,
+      album: "Audibooker",
+    });
+
+    const play = () => void handlePlay();
+    const pause = () => handlePause();
+    const previous = () => selectAdjacentTrack(-1, false);
+    const next = () => selectAdjacentTrack(1, false);
+    const seekBackward = () => seekBy(-15);
+    const seekForward = () => seekBy(15);
+
+    navigator.mediaSession.setActionHandler("play", play);
+    navigator.mediaSession.setActionHandler("pause", pause);
+    navigator.mediaSession.setActionHandler("previoustrack", previous);
+    navigator.mediaSession.setActionHandler("nexttrack", next);
+    navigator.mediaSession.setActionHandler("seekbackward", seekBackward);
+    navigator.mediaSession.setActionHandler("seekforward", seekForward);
+
+    return () => {
+      navigator.mediaSession.setActionHandler("play", null);
+      navigator.mediaSession.setActionHandler("pause", null);
+      navigator.mediaSession.setActionHandler("previoustrack", null);
+      navigator.mediaSession.setActionHandler("nexttrack", null);
+      navigator.mediaSession.setActionHandler("seekbackward", null);
+      navigator.mediaSession.setActionHandler("seekforward", null);
+    };
+  }, [selectedBook?.id, selectedTrack?.id, state.playbackRate]);
+
+  const setStateWith = (updater: (state: SavedState) => SavedState) => {
+    setState((current) => updater(current));
+  };
+
+  const mergeImportedFiles = (files: File[], fallbackTitle?: string) => {
+    const audioFiles = files.filter(isAudioFile);
+    if (!audioFiles.length) {
+      setStatus("没有识别到音频文件");
+      return;
+    }
+
+    const fallbackRoot = fallbackTitle?.trim() || bookTitleInput.trim() || "手动导入";
+    const groups = new Map<string, Array<{ file: File; path: string }>>();
+
+    for (const file of audioFiles) {
+      const path = normalizePath(file, fallbackRoot);
+      const root = rootNameFromPath(path, fallbackRoot);
+      const group = groups.get(root) || [];
+      group.push({ file, path });
+      groups.set(root, group);
+    }
+
+    const importedBooks: BookMeta[] = [];
+    const nextSessionFiles: SessionFiles = {};
+
+    for (const [title, entries] of groups) {
+      const sortedEntries = [...entries].sort((a, b) => collator.compare(a.path, b.path));
+      const bookId = buildBookId(title);
+      const tracks = sortedEntries.map(({ file, path }) => {
+        const track: TrackMeta = {
+          id: buildTrackId(title, path, file),
+          name: trackNameFromPath(path),
+          path,
+          size: file.size,
+          lastModified: file.lastModified,
+        };
+        nextSessionFiles[track.id] = file;
+        return track;
+      });
+      importedBooks.push({
+        id: bookId,
+        title,
+        importedAt: new Date().toISOString(),
+        tracks,
+      });
+    }
+
+    const firstBook = importedBooks[0];
+    const restoredTrackId = firstBook ? chooseInitialTrack(state, firstBook) : undefined;
+    const reconnected = Boolean(firstBook && state.progress[firstBook.id]);
+    const restoredTrack = firstBook?.tracks.find((track) => track.id === restoredTrackId);
+
+    setSessionFiles((current) => ({ ...current, ...nextSessionFiles }));
+    setStateWith((current) => {
+      const byId = new Map(current.books.map((book) => [book.id, book]));
+      for (const book of importedBooks) byId.set(book.id, book);
+      return {
+        ...current,
+        books: Array.from(byId.values()).sort((a, b) => {
+          if (a.id === current.lastBookId) return -1;
+          if (b.id === current.lastBookId) return 1;
+          return collator.compare(a.title, b.title);
+        }),
+        lastBookId: importedBooks[0]?.id || current.lastBookId,
+      };
+    });
+    setSelectedBookId(firstBook?.id);
+    setSelectedTrackId(restoredTrackId || firstBook?.tracks[0]?.id);
+    if (reconnected && firstBook && restoredTrack) {
+      const progress = state.progress[firstBook.id]?.tracks[restoredTrack.id];
+      setStatus(`已重新连接《${firstBook.title}》，可从 ${restoredTrack.name} ${formatClock(progress?.currentTime || 0)} 继续。`);
+    } else {
+      setStatus(`已导入 ${importedBooks.length} 本书，共 ${audioFiles.length} 个音频`);
+    }
+  };
+
+  const handleDirectoryInput = (event: ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(event.target.files || []);
+    mergeImportedFiles(files);
+    event.target.value = "";
+  };
+
+  const handleMultiInput = (event: ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(event.target.files || []);
+    mergeImportedFiles(files, bookTitleInput.trim() || "手动导入");
+    event.target.value = "";
+  };
+
+  const handleShowDirectoryPicker = async () => {
+    try {
+      const picker = (window as Window & { showDirectoryPicker?: (options?: unknown) => Promise<any> })
+        .showDirectoryPicker;
+      if (!picker) {
+        setStatus("当前浏览器不支持新版文件夹选择，请试试传统文件夹选择");
+        return;
+      }
+      const dirHandle = await picker({ mode: "read" });
+      await saveDirectoryHandle(dirHandle);
+      const files = await collectFilesFromDirectoryHandle(dirHandle);
+      mergeImportedFiles(files, dirHandle.name);
+      setStateWith((current) => ({ ...current, checklist: { ...current.checklist, folder: true } }));
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "文件夹选择被取消");
+    }
+  };
+
+  const handleRestoreLastDirectory = async () => {
+    try {
+      const handle = await loadDirectoryHandle();
+      if (!handle) {
+        setStatus("还没有保存过可恢复的文件夹。请先用“选择文件夹”导入一次。");
+        return;
+      }
+      const granted = await verifyDirectoryPermission(handle);
+      if (!granted) {
+        setStatus("浏览器没有获得文件夹访问权限，请重新选择文件夹。");
+        return;
+      }
+      const files = await collectFilesFromDirectoryHandle(handle);
+      mergeImportedFiles(files, handle.name);
+      setStatus(`已恢复上次书库：${handle.name}`);
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "恢复上次书库失败，请重新选择文件夹。");
+    }
+  };
+
+  const updateProgress = (currentTime: number, duration?: number, completed = false) => {
+    if (!selectedBook || !selectedTrack) return;
+    const updatedAt = new Date().toISOString();
+    setStateWith((current) => ({
+      ...current,
+      lastBookId: selectedBook.id,
+      progress: {
+        ...current.progress,
+        [selectedBook.id]: {
+          currentTrackId: selectedTrack.id,
+          tracks: {
+            ...(current.progress[selectedBook.id]?.tracks || {}),
+            [selectedTrack.id]: {
+              currentTime,
+              duration,
+              completed,
+              updatedAt,
+            },
+          },
+        },
+      },
+    }));
+  };
+
+  const addListeningSeconds = (seconds: number) => {
+    if (!selectedBook || !selectedTrack || seconds <= 0) return;
+    const day = todayKey();
+    setStateWith((current) => {
+      const dayStats = current.stats[day] || { seconds: 0, books: {} };
+      const bookStats = dayStats.books[selectedBook.id] || {
+        title: selectedBook.title,
+        seconds: 0,
+        tracks: {},
+      };
+      const trackStats = bookStats.tracks[selectedTrack.id] || {
+        name: selectedTrack.name,
+        seconds: 0,
+      };
+      return {
+        ...current,
+        stats: {
+          ...current.stats,
+          [day]: {
+            seconds: dayStats.seconds + seconds,
+            books: {
+              ...dayStats.books,
+              [selectedBook.id]: {
+                title: selectedBook.title,
+                seconds: bookStats.seconds + seconds,
+                tracks: {
+                  ...bookStats.tracks,
+                  [selectedTrack.id]: {
+                    name: selectedTrack.name,
+                    seconds: trackStats.seconds + seconds,
+                  },
+                },
+              },
+            },
+          },
+        },
+      };
+    });
+  };
+
+  const handleTimeUpdate = () => {
+    const audio = audioRef.current;
+    if (!audio || !selectedBook || !selectedTrack) return;
+
+    const currentTime = audio.currentTime;
+    const duration = Number.isFinite(audio.duration) ? audio.duration : selectedTrack.duration;
+    updateProgress(currentTime, duration);
+
+    if (!audio.paused && !seekingRef.current) {
+      const now = Date.now();
+      const mediaDelta = currentTime - lastMediaTimeRef.current;
+      const wallDelta = (now - lastWallTimeRef.current) / 1000;
+      const listened = Math.max(0, Math.min(wallDelta, mediaDelta / Math.max(audio.playbackRate, 0.1)));
+      if (listened > 0.25 && listened < 120) addListeningSeconds(listened);
+      lastWallTimeRef.current = now;
+    }
+
+    lastMediaTimeRef.current = currentTime;
+  };
+
+  const handleLoadedMetadata = () => {
+    const audio = audioRef.current;
+    if (!audio || !selectedBook || !selectedTrack) return;
+    const duration = audio.duration;
+    setStateWith((current) => ({
+      ...current,
+      books: current.books.map((book) =>
+        book.id === selectedBook.id
+          ? {
+              ...book,
+              tracks: book.tracks.map((track) =>
+                track.id === selectedTrack.id ? { ...track, duration } : track,
+              ),
+            }
+          : book,
+      ),
+    }));
+  };
+
+  const handlePlay = async () => {
+    const audio = audioRef.current;
+    if (!audio || !selectedFile) {
+      setStatus("请先在当前设备上重新选择音频文件");
+      return;
+    }
+    try {
+      lastMediaTimeRef.current = audio.currentTime;
+      lastWallTimeRef.current = Date.now();
+      await audio.play();
+      setIsPlaying(true);
+      setStateWith((current) => ({ ...current, checklist: { ...current.checklist, play: true } }));
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "浏览器阻止了播放");
+    }
+  };
+
+  const handlePause = () => {
+    const audio = audioRef.current;
+    audio?.pause();
+    setIsPlaying(false);
+  };
+
+  const seekBy = (seconds: number) => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    audio.currentTime = Math.max(0, Math.min(audio.duration || Infinity, audio.currentTime + seconds));
+  };
+
+  const selectTrack = (bookId: string, trackId: string, autoplay = false) => {
+    setSelectedBookId(bookId);
+    setSelectedTrackId(trackId);
+    setStateWith((current) => ({
+      ...current,
+      lastBookId: bookId,
+      progress: {
+        ...current.progress,
+        [bookId]: {
+          currentTrackId: trackId,
+          tracks: current.progress[bookId]?.tracks || {},
+        },
+      },
+    }));
+    if (autoplay) {
+      pendingAutoplayRef.current = true;
+    }
+  };
+
+  const selectAdjacentTrack = (direction: -1 | 1, autoplay = isPlaying) => {
+    if (!selectedBook || !selectedTrack) return;
+    const currentIndex = selectedBook.tracks.findIndex((track) => track.id === selectedTrack.id);
+    const next = selectedBook.tracks[currentIndex + direction];
+    if (!next) return;
+    selectTrack(selectedBook.id, next.id, autoplay);
+  };
+
+  const handleEnded = () => {
+    const audio = audioRef.current;
+    if (audio && selectedBook && selectedTrack) {
+      updateProgress(audio.duration || audio.currentTime, audio.duration, true);
+    }
+    if (!selectedBook || !selectedTrack) return;
+    const index = selectedBook.tracks.findIndex((track) => track.id === selectedTrack.id);
+    const nextTrack = selectedBook.tracks[index + 1];
+    if (nextTrack) {
+      selectTrack(selectedBook.id, nextTrack.id, true);
+    } else {
+      setIsPlaying(false);
+      setStatus("这本书已经播放完");
+    }
+  };
+
+  const setPlaybackRate = (rate: number) => {
+    if (audioRef.current) audioRef.current.playbackRate = rate;
+    setStateWith((current) => ({ ...current, playbackRate: rate }));
+  };
+
+  const buildMarkdown = () => {
+    const day = todayKey();
+    const sortedDays = Object.keys(state.stats).sort();
+    const bookTotals = new Map<string, number>();
+    for (const dayStats of Object.values(state.stats)) {
+      for (const [bookId, book] of Object.entries(dayStats.books)) {
+        bookTotals.set(bookId, (bookTotals.get(bookId) || 0) + book.seconds);
+      }
+    }
+    const lines: string[] = [];
+    lines.push("# Audibooker 听书记录");
+    lines.push("");
+    lines.push(`导出时间：${new Date().toLocaleString()}`);
+    lines.push("");
+    lines.push("## 总览");
+    lines.push("");
+    lines.push(`- 书籍数量：${state.books.length}`);
+    lines.push(`- 记录天数：${sortedDays.length}`);
+    lines.push(`- 全部累计：${formatDurationText(Object.values(state.stats).reduce((total, item) => total + item.seconds, 0))}`);
+    lines.push("");
+    lines.push("## 今日");
+    lines.push("");
+    lines.push(`- 日期：${day}`);
+    lines.push(`- 总时长：${formatDurationText(state.stats[day]?.seconds || 0)}`);
+    lines.push("");
+
+    const dayStats = state.stats[day];
+    if (dayStats) {
+      for (const book of Object.values(dayStats.books)) {
+        lines.push(`### ${book.title}`);
+        lines.push("");
+        lines.push(`- 今日累计：${formatDurationText(book.seconds)}`);
+        for (const track of Object.values(book.tracks)) {
+          lines.push(`- ${track.name}：${formatDurationText(track.seconds)}`);
+        }
+        lines.push("");
+      }
+    }
+
+    lines.push("## 每日明细");
+    lines.push("");
+    if (!sortedDays.length) {
+      lines.push("- 暂无记录");
+      lines.push("");
+    }
+    for (const statDay of sortedDays) {
+      const stats = state.stats[statDay];
+      lines.push(`### ${statDay}`);
+      lines.push("");
+      lines.push(`- 当日总时长：${formatDurationText(stats.seconds)}`);
+      for (const book of Object.values(stats.books)) {
+        lines.push(`- ${book.title}：${formatDurationText(book.seconds)}`);
+        for (const track of Object.values(book.tracks)) {
+          lines.push(`  - ${track.name}：${formatDurationText(track.seconds)}`);
+        }
+      }
+      lines.push("");
+    }
+
+    lines.push("## 书籍进度");
+    lines.push("");
+    for (const book of state.books) {
+      const bookProgress = state.progress[book.id];
+      const currentTrack = book.tracks.find((track) => track.id === bookProgress?.currentTrackId);
+      lines.push(`### ${book.title}`);
+      lines.push("");
+      if (currentTrack) {
+        const progress = bookProgress?.tracks[currentTrack.id];
+        lines.push(`- 当前音频：${currentTrack.name}`);
+        lines.push(`- 停在：${formatClock(progress?.currentTime || 0)} / ${formatClock(progress?.duration || currentTrack.duration || 0)}`);
+      } else {
+        lines.push("- 当前音频：无");
+      }
+      lines.push(`- 音频数量：${book.tracks.length}`);
+      lines.push(`- 累计听书：${formatDurationText(bookTotals.get(book.id) || 0)}`);
+      lines.push("");
+    }
+
+    lines.push("## 说明");
+    lines.push("");
+    lines.push("这份 Markdown 是 Audibooker 导出的可读备份。网页仍以浏览器本地保存作为运行数据。");
+    return lines.join("\n");
+  };
+
+  const handleExportMarkdown = () => {
+    exportFile(`audibooker-${todayKey()}-log.md`, buildMarkdown());
+    setStateWith((current) => ({ ...current, checklist: { ...current.checklist, markdown: true } }));
+  };
+
+  const getBookTotalSeconds = (bookId: string) =>
+    Object.values(state.stats).reduce((total, day) => total + (day.books[bookId]?.seconds || 0), 0);
+
+  const allTimeSeconds = Object.values(state.stats).reduce((total, day) => total + day.seconds, 0);
+  const selectedProgress = getTrackProgress(state, selectedBook?.id, selectedTrack?.id);
+  const bookProgress = getBookProgress(state, selectedBook?.id);
+  const completedCount = selectedBook
+    ? selectedBook.tracks.filter((track) => state.progress[selectedBook.id]?.tracks[track.id]?.completed).length
+    : 0;
+  const heatDays = getRecentDays(35);
+  const heroStatus = reconnectNeeded
+    ? `进度还在。请重新选择《${selectedBook?.title}》的文件夹，网页会自动接回上次章节。`
+    : status;
+
+  return (
+    <div className="app-shell">
+      <header className="topbar">
+        <div>
+          <p className="eyebrow">Audibooker</p>
+          <h1>本地有声书播放器</h1>
+        </div>
+        <button className="ghost-button" type="button" onClick={handleExportMarkdown} title="导出 Markdown">
+          <Download size={18} />
+          <span>导出</span>
+        </button>
+      </header>
+
+      <main className="content">
+        <section className="hero-panel">
+          <div>
+            <p className="label">继续播放</p>
+            <h2>{selectedBook ? selectedBook.title : "还没有导入有声书"}</h2>
+            <p className="muted">{heroStatus}</p>
+          </div>
+          <div className="hero-stats">
+            <div>
+              <strong>{books.length}</strong>
+              <span>本书</span>
+            </div>
+            <div>
+              <strong>{selectedBook ? `${completedCount}/${selectedBook.tracks.length}` : "0/0"}</strong>
+              <span>已听章节</span>
+            </div>
+            <div>
+              <strong>{formatDurationText(todayStats?.seconds || 0)}</strong>
+              <span>今日</span>
+            </div>
+          </div>
+        </section>
+
+        <section className="panel import-panel">
+          <div className="section-heading">
+            <FolderOpen size={19} />
+            <h2>{books.length > 0 ? "打开书库" : "导入一本书"}</h2>
+          </div>
+          <div className="primary-actions">
+            {books.length > 0 && (
+              <button type="button" onClick={handleRestoreLastDirectory} title="恢复上次书库">
+                <RefreshCw size={18} />
+                <span>恢复上次书库</span>
+              </button>
+            )}
+            <button type="button" onClick={handleShowDirectoryPicker} title="选择文件夹">
+              <FolderOpen size={18} />
+              <span>{books.length > 0 ? "选择其他文件夹" : "选择文件夹"}</span>
+            </button>
+          </div>
+          <details className="fallback-import">
+            <summary>备用导入方式</summary>
+            <div className="import-grid">
+              <label className="field">
+                <span>多选音频时的书名</span>
+                <input
+                  value={bookTitleInput}
+                  onChange={(event) => setBookTitleInput(event.target.value)}
+                  placeholder="例如 Rich Dad Poor Dad"
+                />
+              </label>
+              <div className="button-row">
+                <label className="file-button" title="传统文件夹选择">
+                  <Upload size={18} />
+                  <span>兼容文件夹</span>
+                  <input ref={directoryInputRef} type="file" multiple onChange={handleDirectoryInput} />
+                </label>
+                <label className="file-button" title="选择多个音频文件">
+                  <FileAudio size={18} />
+                  <span>多个音频</span>
+                  <input
+                    ref={multiInputRef}
+                    type="file"
+                    multiple
+                    accept="audio/*,.mp3,.m4a,.m4b,.aac,.flac,.wav,.ogg,.opus,.webm"
+                    onChange={handleMultiInput}
+                  />
+                </label>
+              </div>
+            </div>
+          </details>
+        </section>
+
+        <nav className="tabs" aria-label="Audibooker 页面分区">
+          <button
+            className={activePanel === "library" ? "active" : ""}
+            type="button"
+            onClick={() => setActivePanel("library")}
+          >
+            <BookOpen size={18} />
+            <span>书架</span>
+          </button>
+          <button
+            className={activePanel === "stats" ? "active" : ""}
+            type="button"
+            onClick={() => setActivePanel("stats")}
+          >
+            <BarChart3 size={18} />
+            <span>统计</span>
+          </button>
+          <button
+            className={activePanel === "backup" ? "active" : ""}
+            type="button"
+            onClick={() => setActivePanel("backup")}
+          >
+            <Download size={18} />
+            <span>备份</span>
+          </button>
+        </nav>
+
+        {activePanel === "library" && (
+          <section className="workspace">
+            <div className="panel">
+              <div className="section-heading">
+                <BookOpen size={19} />
+                <h2>书架</h2>
+              </div>
+              <div className="book-list">
+                {books.length === 0 && <p className="empty">导入一本书后，这里会显示书架。</p>}
+                {books.map((book) => {
+                  const progress = state.progress[book.id];
+                  const track = book.tracks.find((item) => item.id === progress?.currentTrackId);
+                  return (
+                    <button
+                      className={book.id === selectedBook?.id ? "book-row active" : "book-row"}
+                      type="button"
+                      key={book.id}
+                      onClick={() => {
+                        setSelectedBookId(book.id);
+                        setSelectedTrackId(chooseInitialTrack(state, book));
+                      }}
+                    >
+                      <span className="book-mark">{book.title.slice(0, 1).toUpperCase()}</span>
+                      <span>
+                        <strong>{book.title}</strong>
+                        <small>
+                          {track ? `上次：${track.name}` : `${book.tracks.length} 个音频`}
+                          {` · 累计 ${formatDurationText(getBookTotalSeconds(book.id))}`}
+                        </small>
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="panel">
+              <div className="section-heading spread">
+                <div>
+                  <div className="inline-title">
+                    <FileAudio size={19} />
+                    <h2>章节</h2>
+                  </div>
+                  {selectedBook && (
+                    <p className="muted">
+                      {completedCount}/{selectedBook.tracks.length} 已听完
+                    </p>
+                  )}
+                </div>
+                {selectedBook && (
+                  <button
+                    className="ghost-button compact"
+                    type="button"
+                    onClick={() => {
+                      setSelectedTrackId(chooseInitialTrack(state, selectedBook));
+                      setSelectedBookId(selectedBook.id);
+                    }}
+                    title="继续播放"
+                  >
+                    <RefreshCw size={17} />
+                    <span>继续</span>
+                  </button>
+                )}
+              </div>
+              <div className="track-list">
+                {!selectedBook && <p className="empty">选择或导入一本书。</p>}
+                {selectedBook?.tracks.map((track, index) => {
+                  const progress = state.progress[selectedBook.id]?.tracks[track.id];
+                  const active = selectedTrack?.id === track.id;
+                  const hasFile = Boolean(sessionFiles[track.id]);
+                  return (
+                    <button
+                      className={active ? "track-row active" : "track-row"}
+                      type="button"
+                      key={track.id}
+                      onClick={() => selectTrack(selectedBook.id, track.id, false)}
+                    >
+                      <span className="track-index">{`${index + 1}`.padStart(2, "0")}</span>
+                      <span className="track-main">
+                        <strong>{track.name}</strong>
+                        <small>
+                          {progress?.completed
+                            ? "已听完"
+                            : progress?.currentTime
+                              ? `听到 ${formatClock(progress.currentTime)}`
+                              : "未听"}
+                          {!hasFile ? " · 需重新选择文件" : ""}
+                        </small>
+                      </span>
+                      <span className={progress?.completed ? "status-dot done" : progress?.currentTime ? "status-dot mid" : "status-dot"} />
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </section>
+        )}
+
+        {activePanel === "stats" && (
+          <section className="workspace">
+            <div className="panel">
+              <div className="section-heading">
+                <BarChart3 size={19} />
+                <h2>今日统计</h2>
+              </div>
+              <div className="today-card">
+                <strong>{formatDurationText(todayStats?.seconds || 0)}</strong>
+                <span>{todayKey()}</span>
+              </div>
+              <div className="stats-list">
+                {!todayStats && <p className="empty">播放后会开始累计今日时长。</p>}
+                {todayStats &&
+                  Object.entries(todayStats.books).map(([bookId, book]) => (
+                    <div className="stats-row" key={bookId}>
+                      <span>{book.title}</span>
+                      <strong>{formatDurationText(book.seconds)}</strong>
+                    </div>
+                  ))}
+              </div>
+            </div>
+            <div className="panel">
+              <div className="section-heading">
+                <BarChart3 size={19} />
+                <h2>最近 35 天</h2>
+              </div>
+              <div className="heatmap">
+                {heatDays.map((day) => (
+                  <span
+                    key={day}
+                    className="heat-cell"
+                    title={`${day} ${formatDurationText(state.stats[day]?.seconds || 0)}`}
+                    style={{ background: getHeatColor(state.stats[day]?.seconds || 0) }}
+                  />
+                ))}
+              </div>
+              <div className="legend">
+                <span>少</span>
+                <span className="legend-cell one" />
+                <span className="legend-cell two" />
+                <span className="legend-cell three" />
+                <span className="legend-cell four" />
+                <span>多</span>
+              </div>
+            </div>
+          </section>
+        )}
+
+        {activePanel === "backup" && (
+          <section className="workspace">
+            <div className="panel">
+              <div className="section-heading">
+                <Download size={19} />
+                <h2>Markdown 备份</h2>
+              </div>
+              <p className="muted">
+                导出文件会记录每日听书、每本书累计时长和当前停留位置。浏览器负责自动保存运行数据，Markdown 用来备份和查看。
+              </p>
+              <div className="backup-summary">
+                <div>
+                  <strong>{formatDurationText(allTimeSeconds)}</strong>
+                  <span>全部累计</span>
+                </div>
+                <div>
+                  <strong>{state.books.length}</strong>
+                  <span>书籍记录</span>
+                </div>
+              </div>
+            </div>
+            <div className="panel">
+              <div className="section-heading">
+                <Download size={19} />
+                <h2>导出记录</h2>
+              </div>
+              <p className="muted">
+                建议每隔一段时间导出一次。以后如果换域名、换手机或清理浏览器数据，可以用它作为恢复依据。
+              </p>
+              <button type="button" onClick={handleExportMarkdown}>
+                <Download size={18} />
+                <span>导出 Markdown</span>
+              </button>
+            </div>
+          </section>
+        )}
+      </main>
+
+      <aside className="player">
+        <audio
+          ref={audioRef}
+          onTimeUpdate={handleTimeUpdate}
+          onLoadedMetadata={handleLoadedMetadata}
+          onEnded={handleEnded}
+          onPlay={() => setIsPlaying(true)}
+          onPause={() => setIsPlaying(false)}
+          onSeeking={() => {
+            seekingRef.current = true;
+          }}
+          onSeeked={() => {
+            seekingRef.current = false;
+            if (audioRef.current) {
+              lastMediaTimeRef.current = audioRef.current.currentTime;
+              lastWallTimeRef.current = Date.now();
+            }
+          }}
+        />
+        <div className="player-meta">
+          <strong>{selectedTrack?.name || "未选择音频"}</strong>
+          <span>
+            {selectedBook?.title || "导入后开始听书"} · {formatClock(selectedProgress?.currentTime || 0)}
+          </span>
+        </div>
+        <div className="player-controls">
+          <button type="button" onClick={() => selectAdjacentTrack(-1)} title="上一章">
+            <SkipBack size={18} />
+          </button>
+          <button type="button" onClick={() => seekBy(-15)} title="快退 15 秒">
+            <Rewind size={18} />
+          </button>
+          <button className="play-button" type="button" onClick={isPlaying ? handlePause : handlePlay} title="播放/暂停">
+            {isPlaying ? <Pause size={21} /> : <Play size={21} />}
+          </button>
+          <button type="button" onClick={() => seekBy(15)} title="快进 15 秒">
+            <FastForward size={18} />
+          </button>
+          <button type="button" onClick={() => selectAdjacentTrack(1)} title="下一章">
+            <SkipForward size={18} />
+          </button>
+        </div>
+        <div className="rate-row" role="group" aria-label="倍速">
+          {[0.8, 1, 1.25, 1.5, 2].map((rate) => (
+            <button
+              className={state.playbackRate === rate ? "active" : ""}
+              key={rate}
+              type="button"
+              onClick={() => setPlaybackRate(rate)}
+            >
+              {rate}x
+            </button>
+          ))}
+        </div>
+        {selectedTrack && (
+          <div className="progress-line">
+            <div
+              style={{
+                width: `${
+                  selectedProgress?.duration
+                    ? Math.min(100, ((selectedProgress.currentTime || 0) / selectedProgress.duration) * 100)
+                    : 0
+                }%`,
+              }}
+            />
+          </div>
+        )}
+        {selectedBook && bookProgress?.currentTrackId && !selectedFile && (
+          <p className="player-warning">进度还在。重新选择同一本书文件夹后，可以继续播放。</p>
+        )}
+      </aside>
+    </div>
+  );
+}
+
+export default App;

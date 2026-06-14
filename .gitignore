@@ -1,0 +1,7 @@
+.vercel
+node_modules
+dist
+.env
+.env.*
+.codex-*.log
+.codex-deploy-response.json

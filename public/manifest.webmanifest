@@ -1,0 +1,17 @@
+{
+  "name": "Audibooker",
+  "short_name": "Audibooker",
+  "description": "本地有声书播放器",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f4f0e8",
+  "theme_color": "#f4f0e8",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}
