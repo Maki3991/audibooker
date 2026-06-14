@@ -94,6 +94,10 @@ input:focus {
   padding-bottom: 220px;
 }
 
+.app-shell.player-is-collapsed {
+  padding-bottom: 84px;
+}
+
 .topbar,
 .content {
   margin: 0 auto;
@@ -536,6 +540,34 @@ h2 {
   overflow: hidden;
 }
 
+.year-heading {
+  align-items: flex-start;
+  justify-content: space-between;
+}
+
+.year-switcher {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: flex-end;
+}
+
+.year-switcher button {
+  background: #f2eadf;
+  border-color: var(--line);
+  color: var(--ink);
+  font-size: 13px;
+  min-height: 32px;
+  min-width: 58px;
+  padding: 6px 10px;
+}
+
+.year-switcher button.active {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: #fffdf8;
+}
+
 .year-heatmap-scroll {
   max-width: 100%;
   margin-top: 14px;
@@ -736,15 +768,53 @@ h2 {
   gap: 10px;
   left: 50%;
   max-width: 1160px;
-  padding: 14px 18px 12px;
+  padding: 14px 62px 12px 18px;
   position: fixed;
   transform: translateX(-50%);
   width: min(100%, 1160px);
   z-index: 10;
 }
 
+.player.collapsed {
+  align-items: center;
+  grid-template-columns: minmax(0, 1fr) auto;
+  padding: 8px 10px 8px 14px;
+}
+
+.player-toggle {
+  background: #f2eadf;
+  border-color: var(--line);
+  border-radius: 999px;
+  color: var(--ink);
+  min-height: 34px;
+  padding: 6px 10px;
+  position: absolute;
+  right: 14px;
+  top: 12px;
+}
+
+.player-toggle:hover {
+  background: #e8dfd1;
+  border-color: #cfc4b3;
+}
+
+.player-toggle span {
+  font-size: 13px;
+}
+
+.player.collapsed .player-toggle {
+  grid-column: 2;
+  grid-row: 1;
+  position: static;
+}
+
 .player-meta {
   min-width: 0;
+}
+
+.player.collapsed .player-meta {
+  grid-column: 1;
+  grid-row: 1;
 }
 
 .player-meta strong {
@@ -759,6 +829,13 @@ h2 {
   display: flex;
   gap: 8px;
   justify-content: center;
+}
+
+.player.collapsed .player-controls,
+.player.collapsed .rate-row,
+.player.collapsed .progress-row,
+.player.collapsed .player-warning {
+  display: none;
 }
 
 .player-controls button {
@@ -915,6 +992,24 @@ h2 {
 
   .metric-card {
     min-height: 120px;
+  }
+
+  .year-heading {
+    display: grid;
+    gap: 10px;
+  }
+
+  .year-switcher {
+    flex-wrap: nowrap;
+    justify-content: flex-start;
+    max-width: 100%;
+    overflow-x: auto;
+    padding-bottom: 4px;
+    scrollbar-width: thin;
+  }
+
+  .year-switcher button {
+    flex: 0 0 auto;
   }
 }
 

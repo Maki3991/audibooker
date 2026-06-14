@@ -1,6 +1,8 @@
 import {
   BarChart3,
   BookOpen,
+  ChevronDown,
+  ChevronUp,
   Database,
   Download,
   FastForward,
@@ -15,7 +17,7 @@ import {
   Trash2,
   Upload,
 } from "lucide-react";
-import { type CSSProperties, type ChangeEvent, useEffect, useRef, useState } from "react";
+import { type CSSProperties, type ChangeEvent, useEffect, useMemo, useRef, useState } from "react";
 
 type TrackMeta = {
   id: string;
@@ -88,6 +90,8 @@ const LAST_DIRECTORY_HANDLE_KEY = "last-directory";
 
 const AUDIO_EXTENSIONS = new Set(["mp3", "m4a", "m4b", "aac", "flac", "wav", "ogg", "opus", "webm"]);
 const DATA_BACKUP_VERSION = 1;
+const APP_START_YEAR = 2026;
+const FUTURE_STATS_YEARS = 2;
 
 const collator = new Intl.Collator("zh-CN", {
   numeric: true,
@@ -384,6 +388,10 @@ function App() {
   const [status, setStatus] = useState("选择一本有声书文件夹，开始听书。");
   const [isPlaying, setIsPlaying] = useState(false);
   const [activePanel, setActivePanel] = useState<"library" | "stats" | "backup" | "data">("library");
+  const [selectedStatsYear, setSelectedStatsYear] = useState(() =>
+    Math.max(APP_START_YEAR, new Date().getFullYear()),
+  );
+  const [isPlayerCollapsed, setIsPlayerCollapsed] = useState(false);
   const [storageInfo, setStorageInfo] = useState<StorageEstimate | undefined>();
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -1224,7 +1232,15 @@ function App() {
       seconds: getBookTotalSeconds(book.id),
     }))
     .sort((a, b) => b.seconds - a.seconds || collator.compare(a.title, b.title));
-  const statsYear = new Date().getFullYear();
+  const statsYearOptions = useMemo(() => {
+    const currentYear = Math.max(APP_START_YEAR, new Date().getFullYear());
+    const yearsWithStats = Object.keys(state.stats)
+      .map((day) => Number(day.slice(0, 4)))
+      .filter((year) => Number.isInteger(year) && year >= APP_START_YEAR);
+    const lastYear = Math.max(currentYear + FUTURE_STATS_YEARS, ...yearsWithStats);
+    return Array.from({ length: lastYear - APP_START_YEAR + 1 }, (_, index) => APP_START_YEAR + index);
+  }, [state.stats]);
+  const statsYear = selectedStatsYear;
   const yearCalendar = getYearCalendar(statsYear);
   const yearSeconds = Object.entries(state.stats).reduce(
     (total, [day, stats]) => (day.startsWith(`${statsYear}-`) ? total + stats.seconds : total),
@@ -1238,7 +1254,7 @@ function App() {
     : status;
 
   return (
-    <div className="app-shell">
+    <div className={isPlayerCollapsed ? "app-shell player-is-collapsed" : "app-shell"}>
       <header className="topbar">
         <div>
           <p className="eyebrow">Audibooker</p>
@@ -1497,9 +1513,23 @@ function App() {
             </div>
 
             <div className="panel year-panel">
-              <div className="section-heading">
-                <BarChart3 size={19} />
-                <h2>{statsYear} 听书热力图</h2>
+              <div className="section-heading year-heading">
+                <div className="inline-title">
+                  <BarChart3 size={19} />
+                  <h2>{statsYear} 听书热力图</h2>
+                </div>
+                <div className="year-switcher" aria-label="选择统计年份">
+                  {statsYearOptions.map((year) => (
+                    <button
+                      className={year === statsYear ? "active" : ""}
+                      type="button"
+                      key={year}
+                      onClick={() => setSelectedStatsYear(year)}
+                    >
+                      {year}
+                    </button>
+                  ))}
+                </div>
               </div>
               <p className="muted">{statsYear} 年累计 {formatDurationText(yearSeconds)}，每个格子代表一天。</p>
               <div className="year-heatmap-scroll">
@@ -1666,7 +1696,7 @@ function App() {
         )}
       </main>
 
-      <aside className="player">
+      <aside className={isPlayerCollapsed ? "player collapsed" : "player"}>
         <audio
           ref={audioRef}
           onTimeUpdate={handleTimeUpdate}
@@ -1685,6 +1715,15 @@ function App() {
             }
           }}
         />
+        <button
+          className="player-toggle"
+          type="button"
+          onClick={() => setIsPlayerCollapsed((collapsed) => !collapsed)}
+          title={isPlayerCollapsed ? "展开播放器" : "收起播放器"}
+        >
+          {isPlayerCollapsed ? <ChevronUp size={18} /> : <ChevronDown size={18} />}
+          <span>{isPlayerCollapsed ? "展开" : "收起"}</span>
+        </button>
         <div className="player-meta">
           <strong>{selectedTrack?.name || "未选择音频"}</strong>
           <span>
