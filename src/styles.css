@@ -249,6 +249,77 @@ h2 {
   min-width: 150px;
 }
 
+.import-preview {
+  background: #fbf7ee;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  display: grid;
+  gap: 14px;
+  margin-top: 14px;
+  padding: 14px;
+}
+
+.import-preview-grid {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.import-preview-grid div {
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  display: grid;
+  gap: 4px;
+  min-height: 72px;
+  padding: 10px;
+}
+
+.import-preview-grid strong {
+  font-size: 24px;
+  line-height: 1;
+}
+
+.import-preview-grid span,
+.import-folder-list small {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.import-preview-lists {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+
+.import-folder-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.import-folder-list > span {
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  display: grid;
+  gap: 3px;
+  max-width: 100%;
+  min-width: 120px;
+  padding: 8px 10px;
+}
+
+.import-folder-list > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.import-preview-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .fallback-import {
   border-top: 1px solid var(--line);
   margin-top: 14px;
@@ -782,24 +853,25 @@ h2 {
 }
 
 .player-toggle {
-  background: #f2eadf;
-  border-color: var(--line);
+  background: transparent;
+  border-color: transparent;
   border-radius: 999px;
   color: var(--ink);
-  min-height: 34px;
-  padding: 6px 10px;
+  height: 32px;
+  min-height: 32px;
+  opacity: 0.7;
+  padding: 0;
   position: absolute;
   right: 14px;
   top: 12px;
+  width: 32px;
 }
 
 .player-toggle:hover {
-  background: #e8dfd1;
-  border-color: #cfc4b3;
-}
-
-.player-toggle span {
-  font-size: 13px;
+  background: transparent;
+  border-color: transparent;
+  opacity: 1;
+  transform: none;
 }
 
 .player.collapsed .player-toggle {
@@ -979,6 +1051,20 @@ h2 {
     grid-template-columns: 1fr;
   }
 
+  .import-preview-grid,
+  .import-preview-lists {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .import-preview-actions {
+    display: grid;
+    grid-template-columns: 1fr;
+  }
+
+  .import-preview-actions button {
+    width: 100%;
+  }
+
   .button-row button,
   .button-row .file-button,
   .primary-actions button {
@@ -1034,11 +1120,19 @@ h2 {
   }
 
   .tabs button {
+    flex-direction: column;
+    gap: 4px;
+    min-height: 54px;
     padding: 9px 8px;
   }
 
   .tabs span {
     font-size: 13px;
+  }
+
+  .import-preview-grid,
+  .import-preview-lists {
+    grid-template-columns: 1fr;
   }
 
   .player-controls {

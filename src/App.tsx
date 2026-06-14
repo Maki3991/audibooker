@@ -83,6 +83,35 @@ type DataBackup = {
   state: SavedState;
 };
 
+type ImportScanResult = {
+  rootTitle: string;
+  audioFiles: File[];
+  ignoredFileCount: number;
+  ignoredFolders: string[];
+};
+
+type ImportEntry = {
+  file: File;
+  path: string;
+  relativeParts: string[];
+};
+
+type ImportGroup = {
+  title: string;
+  entries: ImportEntry[];
+};
+
+type ImportPlan = {
+  rootTitle: string;
+  entries: ImportEntry[];
+  directEntries: ImportEntry[];
+  childGroups: ImportGroup[];
+  ignoredFileCount: number;
+  ignoredFolders: string[];
+};
+
+type ImportPlanMode = "single" | "split" | "root-only";
+
 const STORAGE_KEY = "audibooker-lab-state-v1";
 const HANDLE_DB_NAME = "audibooker-handles";
 const HANDLE_STORE_NAME = "handles";
@@ -207,14 +236,40 @@ const normalizePath = (file: File, fallbackRoot?: string) => {
   return fallbackRoot ? `${fallbackRoot}/${file.name}` : file.name;
 };
 
-const rootNameFromPath = (path: string, fallback: string) => {
-  const parts = path.split("/").filter(Boolean);
-  return parts.length > 1 ? parts[0] : fallback;
-};
+const pathParts = (path: string) => path.split("/").filter(Boolean);
 
 const trackNameFromPath = (path: string) => {
-  const parts = path.split("/").filter(Boolean);
+  const parts = pathParts(path);
   return parts[parts.length - 1] || path;
+};
+
+const rootTitleFromFiles = (files: File[], fallbackTitle?: string) => {
+  const fallback = fallbackTitle?.trim() || "手动导入";
+  const firstPath = files.map((file) => (file as File & { webkitRelativePath?: string }).webkitRelativePath).find(Boolean);
+  if (!firstPath) return fallback;
+  return pathParts(firstPath)[0] || fallback;
+};
+
+const relativePartsFromPath = (path: string, rootTitle: string) => {
+  const parts = pathParts(path);
+  return parts[0] === rootTitle ? parts.slice(1) : parts;
+};
+
+const folderNamesWithoutAudio = (paths: string[], audioPaths: string[], rootTitle: string) => {
+  const folders = new Set<string>();
+  const audioFolders = new Set<string>();
+
+  for (const path of paths) {
+    const relativeParts = relativePartsFromPath(path, rootTitle);
+    if (relativeParts.length > 1) folders.add(relativeParts[0]);
+  }
+
+  for (const path of audioPaths) {
+    const relativeParts = relativePartsFromPath(path, rootTitle);
+    if (relativeParts.length > 1) audioFolders.add(relativeParts[0]);
+  }
+
+  return [...folders].filter((folder) => !audioFolders.has(folder)).sort(collator.compare);
 };
 
 const buildTrackId = (bookTitle: string, path: string, file: File) =>
@@ -356,27 +411,58 @@ const verifyDirectoryPermission = async (handle: any) => {
   return (await handle.requestPermission(options)) === "granted";
 };
 
-const collectFilesFromDirectoryHandle = async (dirHandle: any) => {
-  const files: File[] = [];
+const scanDirectoryHandle = async (dirHandle: any): Promise<ImportScanResult> => {
+  const audioFiles: File[] = [];
+  const ignoredPaths: string[] = [];
+  const visitedFolders: string[] = [];
 
   const walk = async (directoryHandle: any, prefix: string) => {
+    if (prefix) visitedFolders.push(`${dirHandle.name}/${prefix.replace(/\/$/, "")}`);
+    let hasEntry = false;
     for await (const [name, handle] of directoryHandle.entries()) {
+      hasEntry = true;
       if (handle.kind === "file") {
-        if (!isAudioFileName(name)) continue;
+        if (!isAudioFileName(name)) {
+          ignoredPaths.push(`${dirHandle.name}/${prefix}${name}`);
+          continue;
+        }
         const file = await handle.getFile();
         Object.defineProperty(file, "webkitRelativePath", {
           value: `${dirHandle.name}/${prefix}${name}`,
           configurable: true,
         });
-        files.push(file);
+        audioFiles.push(file);
       } else if (handle.kind === "directory") {
         await walk(handle, `${prefix}${name}/`);
       }
     }
+    if (!hasEntry && prefix) visitedFolders.push(`${dirHandle.name}/${prefix.replace(/\/$/, "")}`);
   };
 
   await walk(dirHandle, "");
-  return files;
+  return {
+    rootTitle: dirHandle.name,
+    audioFiles,
+    ignoredFileCount: ignoredPaths.length,
+    ignoredFolders: folderNamesWithoutAudio(visitedFolders, audioFiles.map((file) => normalizePath(file, dirHandle.name)), dirHandle.name),
+  };
+};
+
+const scanFiles = (files: File[], fallbackTitle?: string): ImportScanResult => {
+  const rootTitle = rootTitleFromFiles(files, fallbackTitle);
+  const audioFiles = files.filter(isAudioFile);
+  const ignoredPaths = files
+    .filter((file) => !isAudioFile(file))
+    .map((file) => normalizePath(file, rootTitle));
+  const allPaths = files.map((file) => normalizePath(file, rootTitle));
+  const audioPaths = audioFiles.map((file) => normalizePath(file, rootTitle));
+
+  return {
+    rootTitle,
+    audioFiles,
+    ignoredFileCount: ignoredPaths.length,
+    ignoredFolders: folderNamesWithoutAudio(allPaths, audioPaths, rootTitle),
+  };
 };
 
 function App() {
@@ -392,6 +478,7 @@ function App() {
     Math.max(APP_START_YEAR, new Date().getFullYear()),
   );
   const [isPlayerCollapsed, setIsPlayerCollapsed] = useState(false);
+  const [pendingImportPlan, setPendingImportPlan] = useState<ImportPlan | undefined>();
   const [storageInfo, setStorageInfo] = useState<StorageEstimate | undefined>();
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -525,28 +612,65 @@ function App() {
     setState((current) => updater(current));
   };
 
-  const mergeImportedFiles = (files: File[], fallbackTitle?: string) => {
-    const audioFiles = files.filter(isAudioFile);
-    if (!audioFiles.length) {
-      setStatus("没有识别到音频文件");
-      return;
+  const buildImportPlan = (scan: ImportScanResult): ImportPlan => {
+    const entries = scan.audioFiles.map((file) => {
+      const path = normalizePath(file, scan.rootTitle);
+      return {
+        file,
+        path,
+        relativeParts: relativePartsFromPath(path, scan.rootTitle),
+      };
+    });
+    const directEntries = entries.filter((entry) => entry.relativeParts.length <= 1);
+    const childMap = new Map<string, ImportEntry[]>();
+
+    for (const entry of entries) {
+      if (entry.relativeParts.length <= 1) continue;
+      const childName = entry.relativeParts[0];
+      const childEntries = childMap.get(childName) || [];
+      childEntries.push(entry);
+      childMap.set(childName, childEntries);
     }
 
-    const fallbackRoot = fallbackTitle?.trim() || bookTitleInput.trim() || "手动导入";
-    const groups = new Map<string, Array<{ file: File; path: string }>>();
+    return {
+      rootTitle: scan.rootTitle,
+      entries,
+      directEntries,
+      childGroups: [...childMap.entries()]
+        .map(([title, groupEntries]) => ({ title, entries: groupEntries }))
+        .sort((a, b) => collator.compare(a.title, b.title)),
+      ignoredFileCount: scan.ignoredFileCount,
+      ignoredFolders: scan.ignoredFolders,
+    };
+  };
 
-    for (const file of audioFiles) {
-      const path = normalizePath(file, fallbackRoot);
-      const root = rootNameFromPath(path, fallbackRoot);
-      const group = groups.get(root) || [];
-      group.push({ file, path });
-      groups.set(root, group);
+  const groupsForImportMode = (plan: ImportPlan, mode: ImportPlanMode) => {
+    if (mode === "root-only") {
+      return plan.directEntries.length ? [{ title: plan.rootTitle, entries: plan.directEntries }] : [];
+    }
+
+    if (mode === "split") {
+      const groups = [...plan.childGroups];
+      if (plan.directEntries.length) groups.unshift({ title: plan.rootTitle, entries: plan.directEntries });
+      return groups;
+    }
+
+    return [{ title: plan.rootTitle, entries: plan.entries }];
+  };
+
+  const importPlan = (plan: ImportPlan, mode: ImportPlanMode) => {
+    const groups = groupsForImportMode(plan, mode).filter((group) => group.entries.length > 0);
+    const audioCount = groups.reduce((total, group) => total + group.entries.length, 0);
+    if (!audioCount) {
+      setPendingImportPlan(undefined);
+      setStatus("没有可导入的音频文件");
+      return;
     }
 
     const importedBooks: BookMeta[] = [];
     const nextSessionFiles: SessionFiles = {};
 
-    for (const [title, entries] of groups) {
+    for (const { title, entries } of groups) {
       const sortedEntries = [...entries].sort((a, b) => collator.compare(a.path, b.path));
       const bookId = buildBookId(title);
       const existingBook = state.books.find((book) => book.id === bookId || book.title === title);
@@ -594,12 +718,41 @@ function App() {
     });
     setSelectedBookId(firstBook?.id);
     setSelectedTrackId(restoredTrackId || firstBook?.tracks[0]?.id);
+    setPendingImportPlan(undefined);
+    const ignoredText = plan.ignoredFileCount || plan.ignoredFolders.length
+      ? `，已忽略 ${plan.ignoredFileCount} 个非音频文件${plan.ignoredFolders.length ? `、${plan.ignoredFolders.length} 个无音频文件夹` : ""}`
+      : "";
     if (reconnected && firstBook && restoredTrack) {
       const progress = state.progress[firstBook.id]?.tracks[restoredTrack.id];
       setStatus(`已重新连接《${firstBook.title}》，可从 ${restoredTrack.name} ${formatClock(progress?.currentTime || 0)} 继续。`);
     } else {
-      setStatus(`已导入 ${importedBooks.length} 本书，共 ${audioFiles.length} 个音频`);
+      setStatus(`已导入 ${importedBooks.length} 本书，共 ${audioCount} 个音频${ignoredText}`);
     }
+  };
+
+  const processImportScan = (scan: ImportScanResult, allowPreview = true) => {
+    const plan = buildImportPlan(scan);
+    if (!plan.entries.length) {
+      setPendingImportPlan(undefined);
+      const ignoredText = plan.ignoredFileCount || plan.ignoredFolders.length
+        ? `，已忽略 ${plan.ignoredFileCount} 个非音频文件${plan.ignoredFolders.length ? `、${plan.ignoredFolders.length} 个无音频文件夹` : ""}`
+        : "";
+      setStatus(`没有识别到音频文件${ignoredText}`);
+      return;
+    }
+
+    if (allowPreview && plan.childGroups.length > 0) {
+      setPendingImportPlan(plan);
+      setStatus("发现子文件夹里也有音频，请在导入预览里选择处理方式。");
+      return;
+    }
+
+    importPlan(plan, "single");
+  };
+
+  const mergeImportedFiles = (files: File[], fallbackTitle?: string, allowPreview = true) => {
+    const title = fallbackTitle?.trim() || bookTitleInput.trim() || "手动导入";
+    processImportScan(scanFiles(files, title), allowPreview);
   };
 
   const handleDirectoryInput = (event: ChangeEvent<HTMLInputElement>) => {
@@ -610,7 +763,7 @@ function App() {
 
   const handleMultiInput = (event: ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(event.target.files || []);
-    mergeImportedFiles(files, bookTitleInput.trim() || "手动导入");
+    mergeImportedFiles(files, bookTitleInput.trim() || "手动导入", false);
     event.target.value = "";
   };
 
@@ -624,8 +777,8 @@ function App() {
       }
       const dirHandle = await picker({ mode: "read" });
       await saveDirectoryHandle(dirHandle);
-      const files = await collectFilesFromDirectoryHandle(dirHandle);
-      mergeImportedFiles(files, dirHandle.name);
+      const scan = await scanDirectoryHandle(dirHandle);
+      processImportScan(scan, true);
       setStateWith((current) => ({ ...current, checklist: { ...current.checklist, folder: true } }));
     } catch (error) {
       setStatus(error instanceof Error ? error.message : "文件夹选择被取消");
@@ -644,9 +797,8 @@ function App() {
         setStatus("浏览器没有获得文件夹访问权限，请重新选择文件夹。");
         return;
       }
-      const files = await collectFilesFromDirectoryHandle(handle);
-      mergeImportedFiles(files, handle.name);
-      setStatus(`已恢复上次书库：${handle.name}`);
+      const scan = await scanDirectoryHandle(handle);
+      processImportScan(scan, false);
     } catch (error) {
       setStatus(error instanceof Error ? error.message : "恢复上次书库失败，请重新选择文件夹。");
     }
@@ -1260,10 +1412,6 @@ function App() {
           <p className="eyebrow">Audibooker</p>
           <h1>本地有声书播放器</h1>
         </div>
-        <button className="ghost-button" type="button" onClick={handleExportMarkdown} title="导出 Markdown">
-          <Download size={18} />
-          <span>导出</span>
-        </button>
       </header>
 
       <main className="content">
@@ -1306,6 +1454,84 @@ function App() {
               <span>{books.length > 0 ? "选择其他文件夹" : "选择文件夹"}</span>
             </button>
           </div>
+          {pendingImportPlan && (
+            <div className="import-preview">
+              <div className="section-heading spread">
+                <div>
+                  <div className="inline-title">
+                    <FolderOpen size={18} />
+                    <h2>导入预览</h2>
+                  </div>
+                  <p className="muted">你选择的是《{pendingImportPlan.rootTitle}》。先确认导入方式，再写入书架。</p>
+                </div>
+              </div>
+              <div className="import-preview-grid">
+                <div>
+                  <strong>{pendingImportPlan.entries.length}</strong>
+                  <span>音频文件</span>
+                </div>
+                <div>
+                  <strong>{pendingImportPlan.directEntries.length}</strong>
+                  <span>当前层音频</span>
+                </div>
+                <div>
+                  <strong>{pendingImportPlan.childGroups.length}</strong>
+                  <span>含音频子文件夹</span>
+                </div>
+                <div>
+                  <strong>{pendingImportPlan.ignoredFileCount}</strong>
+                  <span>忽略的非音频</span>
+                </div>
+              </div>
+              <div className="import-preview-lists">
+                <div>
+                  <span className="label">可拆分为</span>
+                  <div className="import-folder-list">
+                    {pendingImportPlan.directEntries.length > 0 && (
+                      <span>
+                        {pendingImportPlan.rootTitle}
+                        <small>{pendingImportPlan.directEntries.length} 个音频</small>
+                      </span>
+                    )}
+                    {pendingImportPlan.childGroups.map((group) => (
+                      <span key={group.title}>
+                        {group.title}
+                        <small>{group.entries.length} 个音频</small>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+                {(pendingImportPlan.ignoredFolders.length > 0 || pendingImportPlan.ignoredFileCount > 0) && (
+                  <div>
+                    <span className="label">会忽略</span>
+                    <p className="muted">
+                      {pendingImportPlan.ignoredFileCount > 0 ? `${pendingImportPlan.ignoredFileCount} 个非音频文件` : ""}
+                      {pendingImportPlan.ignoredFileCount > 0 && pendingImportPlan.ignoredFolders.length > 0 ? "，" : ""}
+                      {pendingImportPlan.ignoredFolders.length > 0
+                        ? `无音频文件夹：${pendingImportPlan.ignoredFolders.slice(0, 4).join("、")}${pendingImportPlan.ignoredFolders.length > 4 ? " 等" : ""}`
+                        : ""}
+                    </p>
+                  </div>
+                )}
+              </div>
+              <div className="import-preview-actions">
+                <button type="button" onClick={() => importPlan(pendingImportPlan, "single")}>
+                  合并为一本书
+                </button>
+                <button type="button" onClick={() => importPlan(pendingImportPlan, "split")}>
+                  按子文件夹拆书
+                </button>
+                {pendingImportPlan.directEntries.length > 0 && (
+                  <button type="button" onClick={() => importPlan(pendingImportPlan, "root-only")}>
+                    只导入当前层
+                  </button>
+                )}
+                <button className="ghost-button" type="button" onClick={() => setPendingImportPlan(undefined)}>
+                  取消
+                </button>
+              </div>
+            </div>
+          )}
           <details className="fallback-import">
             <summary>备用导入方式</summary>
             <div className="import-grid">
@@ -1362,7 +1588,7 @@ function App() {
             onClick={() => setActivePanel("backup")}
           >
             <Download size={18} />
-            <span>备份</span>
+            <span>导入导出</span>
           </button>
           <button
             className={activePanel === "data" ? "active" : ""}
@@ -1718,11 +1944,11 @@ function App() {
         <button
           className="player-toggle"
           type="button"
+          aria-label={isPlayerCollapsed ? "展开播放器" : "收起播放器"}
           onClick={() => setIsPlayerCollapsed((collapsed) => !collapsed)}
           title={isPlayerCollapsed ? "展开播放器" : "收起播放器"}
         >
           {isPlayerCollapsed ? <ChevronUp size={18} /> : <ChevronDown size={18} />}
-          <span>{isPlayerCollapsed ? "展开" : "收起"}</span>
         </button>
         <div className="player-meta">
           <strong>{selectedTrack?.name || "未选择音频"}</strong>
