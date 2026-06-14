@@ -427,6 +427,10 @@ https://audibooker-ined2zzfs-maki3991s-projects.vercel.app
 验证：
 
 - 本地构建通过。
+
+本地源码存档：
+
+`archives/audibooker-v0.3.3-merge-import-2026-06-14.zip`
 - Vercel 预览构建通过。
 
 Vercel 预览链接：
@@ -579,10 +583,6 @@ https://audibooker.vercel.app
 
 本地源码存档：
 
-`archives/audibooker-v0.3.1-data-delete-2026-06-14.zip`
-
-本地源码存档：
-
 `archives/audibooker-v0.3.0-folder-scan-cache-2026-06-14.zip`
 
 ## 21. 阶段 3.1 交付记录
@@ -616,3 +616,67 @@ https://audibooker.vercel.app
 
 - 本地构建通过。
 - Vercel 生产构建通过。
+
+本地源码存档：
+
+`archives/audibooker-v0.3.1-data-delete-2026-06-14.zip`
+
+## 22. 阶段 3.2 交付记录
+
+交付日期：2026-06-14
+
+目标：
+
+- 支持跨设备迁移书架、进度和统计。
+
+已完成：
+
+- 新增“导出数据 JSON”。
+- 新增“导入数据 JSON”。
+- JSON 备份用于软件恢复，Markdown 继续用于可读记录备份。
+- 导入时会替换当前网页里的书架、进度和统计。
+- 导入后提示用户重新选择本地音频文件夹。
+- 文件夹重连时优先复用已有章节 ID，减少跨设备文件修改时间差异造成的进度断开。
+- 更新 service worker 缓存版本。
+- 部署到 Vercel 生产环境。
+
+固定生产链接：
+
+https://audibooker.vercel.app
+
+验证：
+
+- 本地构建通过。
+- Vercel 生产部署命令完成。
+
+本地源码存档：
+
+`archives/audibooker-v0.3.2-data-import-2026-06-14.zip`
+
+## 23. 阶段 3.3 交付记录
+
+交付日期：2026-06-14
+
+目标：
+
+- 给 JSON 数据导入增加“合并导入”和“覆盖导入”两种路径。
+- 避免用户在跨设备同步时误删当前设备已有记录。
+
+已完成：
+
+- “备份”页新增“合并导入 JSON”按钮。
+- “备份”页新增“覆盖导入 JSON”按钮。
+- 合并导入保留当前设备已有书籍。
+- 合并导入加入导入文件里独有的书籍。
+- 当前设备独有但导入文件没有的书籍不会被删除。
+- 同一本书两边进度不同时，逐本弹窗询问保留哪边。
+- 覆盖导入保留完整替换逻辑，并保留危险确认。
+- 更新 service worker 缓存版本。
+
+固定生产链接：
+
+https://audibooker.vercel.app
+
+验证：
+
+- 本地构建通过。

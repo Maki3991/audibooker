@@ -74,12 +74,20 @@ type SavedState = {
 
 type SessionFiles = Record<string, File>;
 
+type DataBackup = {
+  app: "Audibooker";
+  version: 1;
+  exportedAt: string;
+  state: SavedState;
+};
+
 const STORAGE_KEY = "audibooker-lab-state-v1";
 const HANDLE_DB_NAME = "audibooker-handles";
 const HANDLE_STORE_NAME = "handles";
 const LAST_DIRECTORY_HANDLE_KEY = "last-directory";
 
 const AUDIO_EXTENSIONS = new Set(["mp3", "m4a", "m4b", "aac", "flac", "wav", "ogg", "opus", "webm"]);
+const DATA_BACKUP_VERSION = 1;
 
 const collator = new Intl.Collator("zh-CN", {
   numeric: true,
@@ -106,6 +114,27 @@ const loadState = (): SavedState => {
 
 const saveState = (state: SavedState) => {
   window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+};
+
+const isObjectRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const normalizeImportedState = (value: unknown): SavedState | undefined => {
+  const maybeBackup = isObjectRecord(value) && isObjectRecord(value.state) ? value.state : value;
+  if (!isObjectRecord(maybeBackup)) return undefined;
+  if (!Array.isArray(maybeBackup.books)) return undefined;
+  if (!isObjectRecord(maybeBackup.progress)) return undefined;
+  if (!isObjectRecord(maybeBackup.stats)) return undefined;
+
+  return {
+    ...createEmptyState(),
+    books: maybeBackup.books as BookMeta[],
+    progress: maybeBackup.progress as Record<string, BookProgress>,
+    stats: maybeBackup.stats as Record<string, DayStats>,
+    checklist: isObjectRecord(maybeBackup.checklist) ? maybeBackup.checklist as Checklist : {},
+    lastBookId: typeof maybeBackup.lastBookId === "string" ? maybeBackup.lastBookId : undefined,
+    playbackRate: typeof maybeBackup.playbackRate === "number" ? maybeBackup.playbackRate : 1,
+  };
 };
 
 const todayKey = (date = new Date()) => {
@@ -360,6 +389,8 @@ function App() {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const directoryInputRef = useRef<HTMLInputElement | null>(null);
   const multiInputRef = useRef<HTMLInputElement | null>(null);
+  const dataInputRef = useRef<HTMLInputElement | null>(null);
+  const importModeRef = useRef<"merge" | "replace">("merge");
   const objectUrlRef = useRef<string | null>(null);
   const lastMediaTimeRef = useRef(0);
   const lastWallTimeRef = useRef(Date.now());
@@ -510,10 +541,15 @@ function App() {
     for (const [title, entries] of groups) {
       const sortedEntries = [...entries].sort((a, b) => collator.compare(a.path, b.path));
       const bookId = buildBookId(title);
+      const existingBook = state.books.find((book) => book.id === bookId || book.title === title);
       const tracks = sortedEntries.map(({ file, path }) => {
+        const trackName = trackNameFromPath(path);
+        const matchingTrack =
+          existingBook?.tracks.find((track) => track.path === path && track.size === file.size) ||
+          existingBook?.tracks.find((track) => track.name === trackName && track.size === file.size);
         const track: TrackMeta = {
-          id: buildTrackId(title, path, file),
-          name: trackNameFromPath(path),
+          id: matchingTrack?.id || buildTrackId(title, path, file),
+          name: trackName,
           path,
           size: file.size,
           lastModified: file.lastModified,
@@ -990,6 +1026,184 @@ function App() {
     setStateWith((current) => ({ ...current, checklist: { ...current.checklist, markdown: true } }));
   };
 
+  const buildDataBackup = () => {
+    const backup: DataBackup = {
+      app: "Audibooker",
+      version: DATA_BACKUP_VERSION,
+      exportedAt: new Date().toISOString(),
+      state,
+    };
+    return JSON.stringify(backup, null, 2);
+  };
+
+  const handleExportDataBackup = () => {
+    exportFile(`audibooker-${todayKey()}-data.json`, buildDataBackup(), "application/json;charset=utf-8");
+    setStatus("已导出可导入的数据备份。它不包含音频文件。");
+  };
+
+  const getBookProgressLabel = (sourceState: SavedState, book: BookMeta) => {
+    const progress = sourceState.progress[book.id];
+    const track = book.tracks.find((item) => item.id === progress?.currentTrackId);
+    if (!track) return "没有当前进度";
+    const trackProgress = progress?.tracks[track.id];
+    return `${track.name} ${formatClock(trackProgress?.currentTime || 0)}`;
+  };
+
+  const findMatchingTrack = (sourceTrack: TrackMeta, targetBook: BookMeta) =>
+    targetBook.tracks.find((track) => track.id === sourceTrack.id) ||
+    targetBook.tracks.find((track) => track.path === sourceTrack.path && track.size === sourceTrack.size) ||
+    targetBook.tracks.find((track) => track.name === sourceTrack.name && track.size === sourceTrack.size) ||
+    targetBook.tracks.find((track) => track.path === sourceTrack.path) ||
+    targetBook.tracks.find((track) => track.name === sourceTrack.name);
+
+  const remapBookProgress = (sourceBook: BookMeta, sourceProgress: BookProgress | undefined, targetBook: BookMeta) => {
+    if (!sourceProgress) return undefined;
+    const nextTracks: Record<string, TrackProgress> = {};
+    for (const [sourceTrackId, progress] of Object.entries(sourceProgress.tracks)) {
+      const sourceTrack = sourceBook.tracks.find((track) => track.id === sourceTrackId);
+      const targetTrack = sourceTrack ? findMatchingTrack(sourceTrack, targetBook) : undefined;
+      nextTracks[targetTrack?.id || sourceTrackId] = progress;
+    }
+
+    const sourceCurrentTrack = sourceBook.tracks.find((track) => track.id === sourceProgress.currentTrackId);
+    const targetCurrentTrack = sourceCurrentTrack ? findMatchingTrack(sourceCurrentTrack, targetBook) : undefined;
+    return {
+      currentTrackId: targetCurrentTrack?.id || sourceProgress.currentTrackId,
+      tracks: nextTracks,
+    };
+  };
+
+  const hasProgressConflict = (localState: SavedState, importedState: SavedState, localBook: BookMeta, importedBook: BookMeta) => {
+    const localProgress = localState.progress[localBook.id];
+    const importedProgress = importedState.progress[importedBook.id];
+    if (!localProgress || !importedProgress) return false;
+
+    const remappedImported = remapBookProgress(importedBook, importedProgress, localBook);
+    const localTrackId = localProgress.currentTrackId;
+    const importedTrackId = remappedImported?.currentTrackId;
+    const localTime = localTrackId ? localProgress.tracks[localTrackId]?.currentTime || 0 : 0;
+    const importedTime = importedTrackId ? remappedImported?.tracks[importedTrackId]?.currentTime || 0 : 0;
+
+    return localTrackId !== importedTrackId || Math.abs(localTime - importedTime) > 2;
+  };
+
+  const mergeBookStats = (localBook: BookStats | undefined, importedBook: BookStats) => {
+    if (!localBook) return importedBook;
+    const tracks = { ...localBook.tracks };
+    for (const [trackId, importedTrack] of Object.entries(importedBook.tracks)) {
+      const localTrack = tracks[trackId] || Object.values(tracks).find((track) => track.name === importedTrack.name);
+      tracks[trackId] = {
+        name: importedTrack.name,
+        seconds: Math.max(localTrack?.seconds || 0, importedTrack.seconds),
+      };
+    }
+    return {
+      title: importedBook.title || localBook.title,
+      seconds: Math.max(localBook.seconds, importedBook.seconds),
+      tracks,
+    };
+  };
+
+  const mergeImportedState = (current: SavedState, imported: SavedState) => {
+    const booksById = new Map(current.books.map((book) => [book.id, book]));
+    for (const importedBook of imported.books) {
+      if (!booksById.has(importedBook.id)) booksById.set(importedBook.id, importedBook);
+    }
+
+    const nextProgress: Record<string, BookProgress> = { ...current.progress };
+    for (const importedBook of imported.books) {
+      const localBook = current.books.find((book) => book.id === importedBook.id);
+      const targetBook = localBook || importedBook;
+      const importedProgress = remapBookProgress(importedBook, imported.progress[importedBook.id], targetBook);
+      if (!importedProgress) continue;
+
+      if (!localBook || !current.progress[localBook.id]) {
+        nextProgress[targetBook.id] = importedProgress;
+        continue;
+      }
+
+      if (!hasProgressConflict(current, imported, localBook, importedBook)) {
+        nextProgress[targetBook.id] = importedProgress;
+        continue;
+      }
+
+      const useImported = window.confirm(
+        `《${targetBook.title}》两边都有进度。\n\n当前设备：${getBookProgressLabel(current, localBook)}\n导入数据：${getBookProgressLabel(imported, importedBook)}\n\n点“确定”使用导入进度，点“取消”保留当前设备进度。`,
+      );
+      if (useImported) nextProgress[targetBook.id] = importedProgress;
+    }
+
+    const nextStats: Record<string, DayStats> = { ...current.stats };
+    for (const [day, importedDay] of Object.entries(imported.stats)) {
+      const localDay = nextStats[day] || { seconds: 0, books: {} };
+      const books = { ...localDay.books };
+      for (const [bookId, importedBookStats] of Object.entries(importedDay.books)) {
+        books[bookId] = mergeBookStats(books[bookId], importedBookStats);
+      }
+      nextStats[day] = {
+        seconds: Object.values(books).reduce((total, book) => total + book.seconds, 0),
+        books,
+      };
+    }
+
+    const nextBooks = Array.from(booksById.values()).sort((a, b) => collator.compare(a.title, b.title));
+    return {
+      ...current,
+      books: nextBooks,
+      progress: nextProgress,
+      stats: nextStats,
+      checklist: { ...current.checklist, ...imported.checklist },
+      lastBookId: current.lastBookId || imported.lastBookId || nextBooks[0]?.id,
+      playbackRate: current.playbackRate || imported.playbackRate,
+    };
+  };
+
+  const openDataImport = (mode: "merge" | "replace") => {
+    importModeRef.current = mode;
+    dataInputRef.current?.click();
+  };
+
+  const handleImportDataBackup = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+
+    try {
+      const raw = await file.text();
+      const imported = normalizeImportedState(JSON.parse(raw));
+      if (!imported) {
+        setStatus("这个文件不是有效的 Audibooker 数据备份。");
+        return;
+      }
+
+      const mode = importModeRef.current;
+      const confirmed =
+        mode === "replace"
+          ? window.confirm(
+              "覆盖导入会完全替换当前网页里的书架、进度和统计。\n\n它不会删除本地音频文件，但当前网页记录会被导入文件覆盖。\n\n确定覆盖导入吗？",
+            )
+          : window.confirm(
+              "合并导入会保留当前设备已有书籍，并加入导入文件里的书籍和记录。\n\n同一本书两边进度不同时，会逐本询问保留哪边。\n\n确定合并导入吗？",
+            );
+      if (!confirmed) return;
+
+      handlePause();
+      setSessionFiles({});
+      const nextState = mode === "replace" ? imported : mergeImportedState(state, imported);
+      setState(nextState);
+      const nextBookId = nextState.lastBookId || nextState.books[0]?.id;
+      const nextBook = nextState.books.find((book) => book.id === nextBookId) || nextState.books[0];
+      setSelectedBookId(nextBook?.id);
+      setSelectedTrackId(nextBook ? chooseInitialTrack(nextState, nextBook) : undefined);
+      setStatus(mode === "replace"
+        ? "已覆盖导入数据备份。请重新选择本地音频文件夹。"
+        : "已合并导入数据备份。没有本地音频的书需要重新选择文件夹后才能播放。");
+      await refreshStorageEstimate();
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "导入数据备份失败");
+    }
+  };
+
   const getBookTotalSeconds = (bookId: string) =>
     Object.values(state.stats).reduce((total, day) => total + (day.books[bookId]?.seconds || 0), 0);
 
@@ -1360,15 +1574,36 @@ function App() {
             <div className="panel">
               <div className="section-heading">
                 <Download size={19} />
-                <h2>导出记录</h2>
+                <h2>备份与导入</h2>
               </div>
               <p className="muted">
-                建议每隔一段时间导出一次。以后如果换域名、换手机或清理浏览器数据，可以用它作为恢复依据。
+                Markdown 适合阅读和归档；JSON 适合跨设备导入恢复。JSON 不包含音频文件，导入后仍需重新选择本地音频文件夹。
               </p>
-              <button type="button" onClick={handleExportMarkdown}>
-                <Download size={18} />
-                <span>导出 Markdown</span>
-              </button>
+              <div className="data-actions">
+                <button type="button" onClick={handleExportMarkdown}>
+                  <Download size={18} />
+                  <span>导出 Markdown</span>
+                </button>
+                <button type="button" onClick={handleExportDataBackup}>
+                  <Download size={18} />
+                  <span>导出数据 JSON</span>
+                </button>
+                <button type="button" onClick={() => openDataImport("merge")}>
+                  <Upload size={18} />
+                  <span>合并导入 JSON</span>
+                </button>
+                <button className="danger-button" type="button" onClick={() => openDataImport("replace")}>
+                  <Upload size={18} />
+                  <span>覆盖导入 JSON</span>
+                </button>
+                <input
+                  ref={dataInputRef}
+                  type="file"
+                  accept="application/json,.json"
+                  onChange={(event) => void handleImportDataBackup(event)}
+                  style={{ display: "none" }}
+                />
+              </div>
             </div>
           </section>
         )}
