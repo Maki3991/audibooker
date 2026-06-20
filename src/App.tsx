@@ -108,6 +108,7 @@ type ImportPlan = {
   childGroups: ImportGroup[];
   ignoredFileCount: number;
   ignoredFolders: string[];
+  directoryHandle?: any;
 };
 
 type ImportPlanMode = "single" | "split" | "root-only";
@@ -116,6 +117,7 @@ const STORAGE_KEY = "audibooker-lab-state-v1";
 const HANDLE_DB_NAME = "audibooker-handles";
 const HANDLE_STORE_NAME = "handles";
 const LAST_DIRECTORY_HANDLE_KEY = "last-directory";
+const BOOK_DIRECTORY_HANDLE_PREFIX = "book-directory:";
 
 const AUDIO_EXTENSIONS = new Set(["mp3", "m4a", "m4b", "aac", "flac", "wav", "ogg", "opus", "webm"]);
 const DATA_BACKUP_VERSION = 1;
@@ -381,6 +383,19 @@ const saveDirectoryHandle = async (handle: unknown) => {
   db.close();
 };
 
+const bookDirectoryHandleKey = (bookId: string) => `${BOOK_DIRECTORY_HANDLE_PREFIX}${bookId}`;
+
+const saveBookDirectoryHandle = async (bookId: string, handle: unknown) => {
+  const db = await openHandleDb();
+  await new Promise<void>((resolve, reject) => {
+    const transaction = db.transaction(HANDLE_STORE_NAME, "readwrite");
+    transaction.objectStore(HANDLE_STORE_NAME).put(handle, bookDirectoryHandleKey(bookId));
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () => reject(transaction.error);
+  });
+  db.close();
+};
+
 const loadDirectoryHandle = async () => {
   const db = await openHandleDb();
   const handle = await new Promise<any>((resolve, reject) => {
@@ -393,11 +408,34 @@ const loadDirectoryHandle = async () => {
   return handle;
 };
 
+const loadBookDirectoryHandle = async (bookId: string) => {
+  const db = await openHandleDb();
+  const handle = await new Promise<any>((resolve, reject) => {
+    const transaction = db.transaction(HANDLE_STORE_NAME, "readonly");
+    const request = transaction.objectStore(HANDLE_STORE_NAME).get(bookDirectoryHandleKey(bookId));
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  db.close();
+  return handle;
+};
+
+const clearBookDirectoryHandle = async (bookId: string) => {
+  const db = await openHandleDb();
+  await new Promise<void>((resolve, reject) => {
+    const transaction = db.transaction(HANDLE_STORE_NAME, "readwrite");
+    transaction.objectStore(HANDLE_STORE_NAME).delete(bookDirectoryHandleKey(bookId));
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () => reject(transaction.error);
+  });
+  db.close();
+};
+
 const clearDirectoryHandle = async () => {
   const db = await openHandleDb();
   await new Promise<void>((resolve, reject) => {
     const transaction = db.transaction(HANDLE_STORE_NAME, "readwrite");
-    transaction.objectStore(HANDLE_STORE_NAME).delete(LAST_DIRECTORY_HANDLE_KEY);
+    transaction.objectStore(HANDLE_STORE_NAME).clear();
     transaction.oncomplete = () => resolve();
     transaction.onerror = () => reject(transaction.error);
   });
@@ -612,7 +650,7 @@ function App() {
     setState((current) => updater(current));
   };
 
-  const buildImportPlan = (scan: ImportScanResult): ImportPlan => {
+  const buildImportPlan = (scan: ImportScanResult, directoryHandle?: any): ImportPlan => {
     const entries = scan.audioFiles.map((file) => {
       const path = normalizePath(file, scan.rootTitle);
       return {
@@ -641,6 +679,7 @@ function App() {
         .sort((a, b) => collator.compare(a.title, b.title)),
       ignoredFileCount: scan.ignoredFileCount,
       ignoredFolders: scan.ignoredFolders,
+      directoryHandle,
     };
   };
 
@@ -702,6 +741,9 @@ function App() {
     const reconnected = Boolean(firstBook && state.progress[firstBook.id]);
     const restoredTrack = firstBook?.tracks.find((track) => track.id === restoredTrackId);
 
+    if (plan.directoryHandle) {
+      void Promise.all(importedBooks.map((book) => saveBookDirectoryHandle(book.id, plan.directoryHandle)));
+    }
     setSessionFiles((current) => ({ ...current, ...nextSessionFiles }));
     setStateWith((current) => {
       const byId = new Map(current.books.map((book) => [book.id, book]));
@@ -730,8 +772,8 @@ function App() {
     }
   };
 
-  const processImportScan = (scan: ImportScanResult, allowPreview = true) => {
-    const plan = buildImportPlan(scan);
+  const processImportScan = (scan: ImportScanResult, allowPreview = true, directoryHandle?: any) => {
+    const plan = buildImportPlan(scan, directoryHandle);
     if (!plan.entries.length) {
       setPendingImportPlan(undefined);
       const ignoredText = plan.ignoredFileCount || plan.ignoredFolders.length
@@ -748,6 +790,65 @@ function App() {
     }
 
     importPlan(plan, "single");
+  };
+
+  const entriesForBookFromPlan = (plan: ImportPlan, book: BookMeta, allowLooseSingleFolder = false) => {
+    if (buildBookId(plan.rootTitle) === book.id || plan.rootTitle === book.title) return plan.entries;
+    const childGroup = plan.childGroups.find((group) => buildBookId(group.title) === book.id || group.title === book.title);
+    if (childGroup) return childGroup.entries;
+    if (allowLooseSingleFolder && plan.childGroups.length === 0) return plan.entries;
+    return [];
+  };
+
+  const restoreBookFromHandle = async (book: BookMeta, handle: any, allowLooseSingleFolder = false) => {
+    const scan = await scanDirectoryHandle(handle);
+    const plan = buildImportPlan(scan, handle);
+    const entries = entriesForBookFromPlan(plan, book, allowLooseSingleFolder);
+
+    if (!entries.length) {
+      setStatus(`没有在保存的文件夹里找到《${book.title}》的音频。请重新选择这本书的文件夹。`);
+      return false;
+    }
+
+    const nextSessionFiles: SessionFiles = {};
+    const sortedEntries = [...entries].sort((a, b) => collator.compare(a.path, b.path));
+    const tracks = sortedEntries.map(({ file, path }) => {
+      const trackName = trackNameFromPath(path);
+      const matchingTrack =
+        book.tracks.find((track) => track.path === path && track.size === file.size) ||
+        book.tracks.find((track) => track.name === trackName && track.size === file.size);
+      const track: TrackMeta = {
+        id: matchingTrack?.id || buildTrackId(book.title, path, file),
+        name: trackName,
+        path,
+        size: file.size,
+        lastModified: file.lastModified,
+        duration: matchingTrack?.duration,
+      };
+      nextSessionFiles[track.id] = file;
+      return track;
+    });
+    const restoredBook: BookMeta = {
+      ...book,
+      tracks,
+    };
+    const restoredTrackId = chooseInitialTrack(state, restoredBook) || restoredBook.tracks[0]?.id;
+    const restoredTrack = restoredBook.tracks.find((track) => track.id === restoredTrackId);
+
+    await saveBookDirectoryHandle(book.id, handle);
+    setSessionFiles((current) => ({ ...current, ...nextSessionFiles }));
+    setStateWith((current) => ({
+      ...current,
+      books: current.books.map((item) => item.id === book.id ? restoredBook : item),
+      lastBookId: book.id,
+    }));
+    setSelectedBookId(book.id);
+    setSelectedTrackId(restoredTrackId);
+    setPendingImportPlan(undefined);
+    setStatus(restoredTrack
+      ? `已恢复《${book.title}》，可从 ${restoredTrack.name} 继续。`
+      : `已恢复《${book.title}》。`);
+    return true;
   };
 
   const mergeImportedFiles = (files: File[], fallbackTitle?: string, allowPreview = true) => {
@@ -778,18 +879,23 @@ function App() {
       const dirHandle = await picker({ mode: "read" });
       await saveDirectoryHandle(dirHandle);
       const scan = await scanDirectoryHandle(dirHandle);
-      processImportScan(scan, true);
+      processImportScan(scan, true, dirHandle);
       setStateWith((current) => ({ ...current, checklist: { ...current.checklist, folder: true } }));
     } catch (error) {
       setStatus(error instanceof Error ? error.message : "文件夹选择被取消");
     }
   };
 
-  const handleRestoreLastDirectory = async () => {
+  const handleRestoreCurrentBook = async () => {
     try {
-      const handle = await loadDirectoryHandle();
+      if (!selectedBook) {
+        setStatus("请先选择一本书。");
+        return;
+      }
+      const bookHandle = await loadBookDirectoryHandle(selectedBook.id);
+      const handle = bookHandle || await loadDirectoryHandle();
       if (!handle) {
-        setStatus("还没有保存过可恢复的文件夹。请先用“选择文件夹”导入一次。");
+        setStatus(`《${selectedBook.title}》还没有保存过文件夹授权。请重新选择这本书的文件夹。`);
         return;
       }
       const granted = await verifyDirectoryPermission(handle);
@@ -797,10 +903,9 @@ function App() {
         setStatus("浏览器没有获得文件夹访问权限，请重新选择文件夹。");
         return;
       }
-      const scan = await scanDirectoryHandle(handle);
-      processImportScan(scan, false);
+      await restoreBookFromHandle(selectedBook, handle, Boolean(bookHandle));
     } catch (error) {
-      setStatus(error instanceof Error ? error.message : "恢复上次书库失败，请重新选择文件夹。");
+      setStatus(error instanceof Error ? error.message : "恢复当前书失败，请重新选择这本书的文件夹。");
     }
   };
 
@@ -1004,6 +1109,7 @@ function App() {
       for (const track of book.tracks) delete next[track.id];
       return next;
     });
+    void clearBookDirectoryHandle(book.id);
 
     setStateWith((current) => {
       const nextProgress = { ...current.progress };
@@ -1059,7 +1165,7 @@ function App() {
     try {
       await clearDirectoryHandle();
       await refreshStorageEstimate();
-      setStatus("已清除上次书库的文件夹授权记录。下次需要重新选择文件夹。");
+      setStatus("已清除所有书的文件夹授权记录。下次需要重新选择对应书籍的文件夹。");
     } catch (error) {
       setStatus(error instanceof Error ? error.message : "清除文件夹授权记录失败");
     }
@@ -1444,9 +1550,9 @@ function App() {
           </div>
           <div className="primary-actions">
             {books.length > 0 && (
-              <button type="button" onClick={handleRestoreLastDirectory} title="恢复上次书库">
+              <button type="button" onClick={handleRestoreCurrentBook} title="恢复当前书">
                 <RefreshCw size={18} />
-                <span>恢复上次书库</span>
+                <span>恢复当前书</span>
               </button>
             )}
             <button type="button" onClick={handleShowDirectoryPicker} title="选择文件夹">
