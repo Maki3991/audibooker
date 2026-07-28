@@ -4,21 +4,17 @@
     "type": "split",
     "children": [
       {
-        "id": "9de209b821e27a33",
+        "id": "007f97e6fd3c6442",
         "type": "tabs",
         "children": [
           {
-            "id": "62cb2d2012a163ff",
+            "id": "2145a513bcbb7b96",
             "type": "leaf",
             "state": {
-              "type": "markdown",
-              "state": {
-                "file": "docs/audibooker-2026-06-14-log (1).md",
-                "mode": "source",
-                "source": false
-              },
+              "type": "empty",
+              "state": {},
               "icon": "lucide-file",
-              "title": "audibooker-2026-06-14-log (1)"
+              "title": "新标签页"
             }
           }
         ]
@@ -78,8 +74,7 @@
       }
     ],
     "direction": "horizontal",
-    "width": 300,
-    "collapsed": true
+    "width": 300
   },
   "right": {
     "id": "0910519ddf03e77e",
@@ -184,24 +179,24 @@
       "bases:新建数据库": false
     }
   },
-  "active": "62cb2d2012a163ff",
+  "active": "2145a513bcbb7b96",
   "lastOpenFiles": [
-    "docs/audibooker-2026-06-14-log.md",
     "docs/audibooker-2026-06-14-log (1).md",
+    "dist/assets/index-CPq3okwR.css",
+    "dist/assets/index-CojIuuLv.js",
+    "dist/assets/index-Day1ZVTU.css",
+    "dist/assets/index-8w5MyP_W.js",
+    "dist/assets/index-Ct8V0bxw.js",
+    "dist/assets/index-dTystMxA.css",
+    "dist/assets/index-anSO4C0G.js",
+    "dist/assets/index-8N5i3Zm8.css",
+    "archives/audibooker-v0.3.3-merge-import-2026-06-14.zip",
+    "dist/assets/index-jMFx1zOo.js",
+    "docs/audibooker-2026-06-14-log.md",
     "docs/design-thinking-discovery.md",
     "docs/mvp-test.md",
     "docs/product-discovery.md",
     "docs/mobile-test.md",
-    "dist/index.html",
-    "dist/assets/index-D-XOWiVJ.css",
-    "dist/assets/index-CyF_xJNE.js",
-    "dist/assets",
-    "node_modules/@jridgewell/resolve-uri/dist/types/resolve-uri.d.ts",
-    "node_modules/@jridgewell/resolve-uri/dist/types",
-    "node_modules/@jridgewell/resolve-uri/dist/resolve-uri.umd.js.map",
-    "node_modules/@jridgewell/resolve-uri/dist/resolve-uri.mjs.map",
-    "node_modules/@jridgewell/resolve-uri/dist/resolve-uri.umd.js",
-    "node_modules/@jridgewell/resolve-uri/dist/resolve-uri.mjs",
     "dist/icon.svg",
     "node_modules/@types/react/README.md",
     "node_modules/csstype/README.md",
@@ -222,7 +217,6 @@
     "node_modules/update-browserslist-db/README.md",
     "node_modules/semver/README.md",
     "node_modules/jsesc/README.md",
-    "node_modules/fdir/README.md",
     "public/icon.svg"
   ]
 }
