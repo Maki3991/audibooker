@@ -1,5 +1,7 @@
 import {
   BarChart3,
+  BookmarkCheck,
+  BookmarkPlus,
   BookOpen,
   ChevronDown,
   ChevronUp,
@@ -8,6 +10,8 @@ import {
   FastForward,
   FileAudio,
   FolderOpen,
+  Maximize,
+  Minimize,
   Pause,
   Play,
   RefreshCw,
@@ -18,6 +22,7 @@ import {
   Upload,
 } from "lucide-react";
 import { type CSSProperties, type ChangeEvent, useEffect, useMemo, useRef, useState } from "react";
+import ThemeControl from "./ThemeControl";
 
 type TrackMeta = {
   id: string;
@@ -47,6 +52,13 @@ type BookProgress = {
   tracks: Record<string, TrackProgress>;
 };
 
+type AudioBookmark = {
+  bookId: string;
+  trackId: string;
+  timeSeconds: number;
+  createdAt: string;
+};
+
 type TrackStats = {
   name: string;
   seconds: number;
@@ -68,6 +80,7 @@ type Checklist = Record<string, boolean>;
 type SavedState = {
   books: BookMeta[];
   progress: Record<string, BookProgress>;
+  bookmarks: AudioBookmark[];
   stats: Record<string, DayStats>;
   checklist: Checklist;
   lastBookId?: string;
@@ -75,6 +88,13 @@ type SavedState = {
 };
 
 type SessionFiles = Record<string, File>;
+
+type AudioSource = {
+  bookId: string;
+  trackId: string;
+  file: File;
+  url: string;
+};
 
 type DataBackup = {
   app: "Audibooker";
@@ -132,6 +152,7 @@ const collator = new Intl.Collator("zh-CN", {
 const createEmptyState = (): SavedState => ({
   books: [],
   progress: {},
+  bookmarks: [],
   stats: {},
   checklist: {},
   playbackRate: 1,
@@ -154,6 +175,15 @@ const saveState = (state: SavedState) => {
 const isObjectRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
+const isAudioBookmark = (value: unknown): value is AudioBookmark =>
+  isObjectRecord(value) &&
+  typeof value.bookId === "string" &&
+  typeof value.trackId === "string" &&
+  typeof value.timeSeconds === "number" &&
+  Number.isFinite(value.timeSeconds) &&
+  value.timeSeconds >= 0 &&
+  typeof value.createdAt === "string";
+
 const normalizeImportedState = (value: unknown): SavedState | undefined => {
   const maybeBackup = isObjectRecord(value) && isObjectRecord(value.state) ? value.state : value;
   if (!isObjectRecord(maybeBackup)) return undefined;
@@ -165,6 +195,7 @@ const normalizeImportedState = (value: unknown): SavedState | undefined => {
     ...createEmptyState(),
     books: maybeBackup.books as BookMeta[],
     progress: maybeBackup.progress as Record<string, BookProgress>,
+    bookmarks: Array.isArray(maybeBackup.bookmarks) ? maybeBackup.bookmarks.filter(isAudioBookmark) : [],
     stats: maybeBackup.stats as Record<string, DayStats>,
     checklist: isObjectRecord(maybeBackup.checklist) ? maybeBackup.checklist as Checklist : {},
     lastBookId: typeof maybeBackup.lastBookId === "string" ? maybeBackup.lastBookId : undefined,
@@ -355,11 +386,11 @@ const getYearCalendar = (year: number) => {
 
 const getHeatColor = (seconds: number) => {
   const minutes = seconds / 60;
-  if (minutes <= 0) return "#e2ded5";
-  if (minutes < 15) return "#b9d8bd";
-  if (minutes < 30) return "#79b583";
-  if (minutes < 60) return "#4f8f61";
-  return "#2f6848";
+  if (minutes <= 0) return "var(--heat-0)";
+  if (minutes < 15) return "var(--heat-1)";
+  if (minutes < 30) return "var(--heat-2)";
+  if (minutes < 60) return "var(--heat-3)";
+  return "var(--heat-4)";
 };
 
 const openHandleDb = () =>
@@ -503,6 +534,57 @@ const scanFiles = (files: File[], fallbackTitle?: string): ImportScanResult => {
   };
 };
 
+function PreviousTrackButton({ label, size, disabled, onPrevious, onRestart }: {
+  label: string;
+  size: number;
+  disabled: boolean;
+  onPrevious: () => void;
+  onRestart: () => void;
+}) {
+  const press = useRef<{ pointerId: number; startedAt: number } | null>(null);
+  const restarted = useRef(false);
+
+  const cancelPress = () => {
+    press.current = null;
+  };
+
+  return (
+    <button
+      className="previous-track-button"
+      type="button"
+      aria-label={label}
+      aria-description="长按从头播放当前音频"
+      disabled={disabled}
+      onPointerDown={(event) => {
+        if (!event.isPrimary || event.button !== 0) return;
+        restarted.current = false;
+        press.current = { pointerId: event.pointerId, startedAt: performance.now() };
+      }}
+      onPointerUp={(event) => {
+        const started = press.current;
+        if (started?.pointerId !== event.pointerId) return;
+        cancelPress();
+        if (performance.now() - started.startedAt >= 600) {
+          restarted.current = true;
+          onRestart();
+        }
+      }}
+      onPointerCancel={cancelPress}
+      onPointerLeave={cancelPress}
+      onContextMenu={(event) => event.preventDefault()}
+      onClick={(event) => {
+        if (restarted.current && event.detail > 0) {
+          restarted.current = false;
+          return;
+        }
+        onPrevious();
+      }}
+    >
+      <SkipBack size={size} aria-hidden="true" />
+    </button>
+  );
+}
+
 function App() {
   const [state, setState] = useState<SavedState>(() => loadState());
   const [sessionFiles, setSessionFiles] = useState<SessionFiles>({});
@@ -516,19 +598,21 @@ function App() {
     Math.max(APP_START_YEAR, new Date().getFullYear()),
   );
   const [isPlayerCollapsed, setIsPlayerCollapsed] = useState(false);
+  const [lastBookmark, setLastBookmark] = useState<AudioBookmark>();
   const [pendingImportPlan, setPendingImportPlan] = useState<ImportPlan | undefined>();
   const [storageInfo, setStorageInfo] = useState<StorageEstimate | undefined>();
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const mobilePlayerRef = useRef<HTMLDialogElement | null>(null);
+  const mobilePlayerScreenRef = useRef<HTMLDivElement | null>(null);
   const directoryInputRef = useRef<HTMLInputElement | null>(null);
   const multiInputRef = useRef<HTMLInputElement | null>(null);
   const dataInputRef = useRef<HTMLInputElement | null>(null);
   const importModeRef = useRef<"merge" | "replace">("merge");
-  const objectUrlRef = useRef<string | null>(null);
+  const audioSourceRef = useRef<AudioSource | null>(null);
   const lastMediaTimeRef = useRef(0);
   const lastWallTimeRef = useRef(Date.now());
   const seekingRef = useRef(false);
-  const pendingAutoplayRef = useRef(false);
   const longPressTimerRef = useRef<ReturnType<typeof window.setTimeout> | null>(null);
   const longPressTriggeredRef = useRef(false);
 
@@ -543,6 +627,25 @@ function App() {
   useEffect(() => {
     saveState(state);
   }, [state]);
+
+  useEffect(() => {
+    if (!lastBookmark) return;
+    const timeout = window.setTimeout(() => setLastBookmark(undefined), 1800);
+    return () => window.clearTimeout(timeout);
+  }, [lastBookmark]);
+
+  useEffect(() => {
+    const dialog = mobilePlayerRef.current;
+    const screen = mobilePlayerScreenRef.current;
+    if (!dialog || !screen) return;
+
+    const handleFullscreenChange = () => {
+      if (!document.fullscreenElement && dialog.open) dialog.close();
+    };
+
+    screen.addEventListener("fullscreenchange", handleFullscreenChange);
+    return () => screen.removeEventListener("fullscreenchange", handleFullscreenChange);
+  }, []);
 
   const refreshStorageEstimate = async () => {
     if (!navigator.storage?.estimate) {
@@ -570,45 +673,23 @@ function App() {
   }, [selectedBook, selectedTrackId, state]);
 
   useEffect(() => {
-    if (!audioRef.current) return;
-    const audio = audioRef.current;
-
-    if (objectUrlRef.current) {
-      URL.revokeObjectURL(objectUrlRef.current);
-      objectUrlRef.current = null;
-    }
-
-    if (!selectedFile || !selectedBook || !selectedTrack) {
-      audio.removeAttribute("src");
-      audio.load();
+    if (selectedFile && selectedBook && selectedTrack) {
+      const progress = getTrackProgress(state, selectedBook.id, selectedTrack.id);
+      loadTrackAudio(selectedBook.id, selectedTrack, selectedFile, progress?.currentTime ?? 0);
+    } else if (audioSourceRef.current) {
+      URL.revokeObjectURL(audioSourceRef.current.url);
+      audioSourceRef.current = null;
+      audioRef.current?.removeAttribute("src");
+      audioRef.current?.load();
       setIsPlaying(false);
-      return;
     }
-
-    const url = URL.createObjectURL(selectedFile);
-    objectUrlRef.current = url;
-    audio.src = url;
-    audio.playbackRate = state.playbackRate;
-    const progress = getTrackProgress(state, selectedBook.id, selectedTrack.id);
-    if (progress?.currentTime) {
-      audio.currentTime = progress.currentTime;
-    }
-    audio.load();
-    setStatus(`已载入：${selectedTrack.name}`);
-
-    return () => {
-      if (objectUrlRef.current) {
-        URL.revokeObjectURL(objectUrlRef.current);
-        objectUrlRef.current = null;
-      }
-    };
   }, [selectedBook?.id, selectedFile, selectedTrack?.id]);
 
-  useEffect(() => {
-    if (!pendingAutoplayRef.current || !selectedFile) return;
-    pendingAutoplayRef.current = false;
-    window.setTimeout(() => void handlePlay(), 80);
-  }, [selectedFile, selectedTrack?.id]);
+  useEffect(() => () => {
+    if (!audioSourceRef.current) return;
+    URL.revokeObjectURL(audioSourceRef.current.url);
+    audioSourceRef.current = null;
+  }, []);
 
   useEffect(() => {
     const audio = audioRef.current;
@@ -624,7 +705,7 @@ function App() {
 
     const play = () => void handlePlay();
     const pause = () => handlePause();
-    const previous = () => selectAdjacentTrack(-1, false);
+    const previous = () => selectAdjacentTrack(-1);
     const next = () => selectAdjacentTrack(1, false);
     const seekBackward = () => seekBy(-15);
     const seekForward = () => seekBy(15);
@@ -644,7 +725,7 @@ function App() {
       navigator.mediaSession.setActionHandler("seekbackward", null);
       navigator.mediaSession.setActionHandler("seekforward", null);
     };
-  }, [selectedBook?.id, selectedTrack?.id, state.playbackRate]);
+  }, [selectedBook?.id, selectedTrack?.id, sessionFiles, state.playbackRate]);
 
   const setStateWith = (updater: (state: SavedState) => SavedState) => {
     setState((current) => updater(current));
@@ -973,13 +1054,45 @@ function App() {
     });
   };
 
-  const handleTimeUpdate = () => {
+  const loadTrackAudio = (bookId: string, track: TrackMeta, file: File, startTime: number) => {
     const audio = audioRef.current;
-    if (!audio || !selectedBook || !selectedTrack) return;
+    if (!audio) return;
+
+    const previous = audioSourceRef.current;
+    if (previous?.file === file && previous.bookId === bookId && previous.trackId === track.id) return;
+
+    const url = URL.createObjectURL(file);
+    audioSourceRef.current = { bookId, trackId: track.id, file, url };
+    audio.src = url;
+    audio.load();
+    setIsPlaying(false);
+    audio.playbackRate = state.playbackRate;
+    audio.currentTime = Number.isFinite(startTime) ? Math.max(0, startTime) : 0;
+    lastMediaTimeRef.current = audio.currentTime;
+    lastWallTimeRef.current = Date.now();
+    seekingRef.current = false;
+    if (previous) URL.revokeObjectURL(previous.url);
+    setStatus(`已载入：${track.name}`);
+  };
+
+  const getCurrentAudio = () => {
+    const audio = audioRef.current;
+    const source = audioSourceRef.current;
+    if (
+      !audio || !source || source.bookId !== selectedBook?.id || source.trackId !== selectedTrack?.id ||
+      audio.currentSrc !== source.url || audio.readyState < HTMLMediaElement.HAVE_METADATA
+    ) return undefined;
+    return audio;
+  };
+
+  const handleTimeUpdate = () => {
+    const audio = getCurrentAudio();
+    if (!audio || !selectedTrack) return;
 
     const currentTime = audio.currentTime;
     const duration = Number.isFinite(audio.duration) ? audio.duration : selectedTrack.duration;
-    updateProgress(currentTime, duration);
+    const progress = getTrackProgress(state, selectedBook?.id, selectedTrack.id);
+    if (!audio.paused || !progress?.completed) updateProgress(currentTime, duration);
 
     if (!audio.paused && !seekingRef.current) {
       const now = Date.now();
@@ -994,7 +1107,7 @@ function App() {
   };
 
   const handleLoadedMetadata = () => {
-    const audio = audioRef.current;
+    const audio = getCurrentAudio();
     if (!audio || !selectedBook || !selectedTrack) return;
     const duration = audio.duration;
     setStateWith((current) => ({
@@ -1014,7 +1127,8 @@ function App() {
 
   const handlePlay = async () => {
     const audio = audioRef.current;
-    if (!audio || !selectedFile) {
+    const source = audioSourceRef.current;
+    if (!audio || !source) {
       setStatus("请先在当前设备上重新选择音频文件");
       return;
     }
@@ -1022,9 +1136,9 @@ function App() {
       lastMediaTimeRef.current = audio.currentTime;
       lastWallTimeRef.current = Date.now();
       await audio.play();
-      setIsPlaying(true);
       setStateWith((current) => ({ ...current, checklist: { ...current.checklist, play: true } }));
     } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") return;
       setStatus(error instanceof Error ? error.message : "浏览器阻止了播放");
     }
   };
@@ -1041,43 +1155,93 @@ function App() {
     audio.currentTime = Math.max(0, Math.min(audio.duration || Infinity, audio.currentTime + seconds));
   };
 
-  const selectTrack = (bookId: string, trackId: string, autoplay = false) => {
-    setSelectedBookId(bookId);
-    setSelectedTrackId(trackId);
-    setStateWith((current) => ({
-      ...current,
-      lastBookId: bookId,
-      progress: {
-        ...current.progress,
-        [bookId]: {
-          currentTrackId: trackId,
-          tracks: current.progress[bookId]?.tracks || {},
-        },
-      },
-    }));
-    if (autoplay) {
-      pendingAutoplayRef.current = true;
+  const openMobilePlayer = () => {
+    setLastBookmark(undefined);
+    mobilePlayerRef.current?.showModal();
+    if (document.fullscreenEnabled && !document.fullscreenElement) {
+      void mobilePlayerScreenRef.current?.requestFullscreen({ navigationUI: "hide" }).catch(() => {
+        // The dialog still covers the available viewport if fullscreen is denied.
+      });
     }
   };
 
-  const selectAdjacentTrack = (direction: -1 | 1, autoplay = isPlaying) => {
+  const exitMobileFullscreen = () => {
+    if (document.fullscreenElement === mobilePlayerScreenRef.current) {
+      void document.exitFullscreen().catch(() => undefined);
+    }
+  };
+
+  const markCurrentTime = () => {
+    const audio = audioRef.current;
+    if (!selectedBook || !selectedTrack || !selectedFile || !audio || audio.readyState < HTMLMediaElement.HAVE_METADATA) return;
+
+    const bookmark: AudioBookmark = {
+      bookId: selectedBook.id,
+      trackId: selectedTrack.id,
+      timeSeconds: audio.currentTime,
+      createdAt: new Date().toISOString(),
+    };
+    setStateWith((current) => ({ ...current, bookmarks: [...current.bookmarks, bookmark] }));
+    setLastBookmark(bookmark);
+  };
+
+  const selectTrack = (track: TrackMeta, { autoplay = false, fromStart = false } = {}) => {
+    if (!selectedBook) return;
+
+    const bookId = selectedBook.id;
+    const file = sessionFiles[track.id];
+    const progress = getTrackProgress(state, bookId, track.id);
+    const restart = Boolean(file && (fromStart || (autoplay && progress?.completed)));
+    const isCurrentTrack = selectedTrack?.id === track.id;
+    if (!isCurrentTrack && !getCurrentAudio()?.ended) handleTimeUpdate();
+
+    setSelectedBookId(bookId);
+    setSelectedTrackId(track.id);
+    const updatedAt = new Date().toISOString();
+    setStateWith((current) => {
+      const tracks = current.progress[bookId]?.tracks || {};
+      return {
+        ...current,
+        lastBookId: bookId,
+        progress: {
+          ...current.progress,
+          [bookId]: {
+            currentTrackId: track.id,
+            tracks: restart ? {
+              ...tracks,
+              [track.id]: { currentTime: 0, completed: false, duration: tracks[track.id]?.duration ?? track.duration, updatedAt },
+            } : tracks,
+          },
+        },
+      };
+    });
+
+    if (!file) return;
+    loadTrackAudio(bookId, track, file, restart ? 0 : (progress?.currentTime ?? 0));
+    if (restart && isCurrentTrack && audioRef.current) audioRef.current.currentTime = 0;
+    if (autoplay) void handlePlay();
+  };
+
+  const selectAdjacentTrack = (direction: -1 | 1, autoplay = direction === -1 || isPlaying) => {
     if (!selectedBook || !selectedTrack) return;
     const currentIndex = selectedBook.tracks.findIndex((track) => track.id === selectedTrack.id);
     const next = selectedBook.tracks[currentIndex + direction];
     if (!next) return;
-    selectTrack(selectedBook.id, next.id, autoplay);
+    selectTrack(next, { autoplay });
+  };
+
+  const restartCurrentTrack = () => {
+    if (selectedTrack && selectedFile) selectTrack(selectedTrack, { autoplay: true, fromStart: true });
   };
 
   const handleEnded = () => {
-    const audio = audioRef.current;
-    if (audio && selectedBook && selectedTrack) {
-      updateProgress(audio.duration || audio.currentTime, audio.duration, true);
-    }
-    if (!selectedBook || !selectedTrack) return;
+    const audio = getCurrentAudio();
+    if (!audio?.ended || !selectedBook || !selectedTrack) return;
+    updateProgress(audio.duration || audio.currentTime, audio.duration, true);
     const index = selectedBook.tracks.findIndex((track) => track.id === selectedTrack.id);
     const nextTrack = selectedBook.tracks[index + 1];
     if (nextTrack) {
-      selectTrack(selectedBook.id, nextTrack.id, true);
+      selectTrack(nextTrack, { autoplay: true });
     } else {
       setIsPlaying(false);
       setStatus("这本书已经播放完");
@@ -1097,7 +1261,7 @@ function App() {
   };
 
   const deleteBook = (book: BookMeta) => {
-    const confirmed = window.confirm(`从书架删除《${book.title}》？\n\n这只会删除网页里的书架、进度和统计记录，不会删除你本地的音频文件。`);
+    const confirmed = window.confirm(`从书架删除《${book.title}》？\n\n这只会删除网页里这本书的进度、时间标记和统计记录，不会删除你本地的音频文件。`);
     if (!confirmed) return;
 
     const remainingBooks = books.filter((item) => item.id !== book.id);
@@ -1129,6 +1293,7 @@ function App() {
         ...current,
         books: current.books.filter((item) => item.id !== book.id),
         progress: nextProgress,
+        bookmarks: current.bookmarks.filter((bookmark) => bookmark.bookId !== book.id),
         stats: nextStats,
         lastBookId: current.lastBookId === book.id ? remainingBooks[0]?.id : current.lastBookId,
       };
@@ -1172,7 +1337,7 @@ function App() {
   };
 
   const handleResetAppData = async () => {
-    const confirmed = window.confirm("确定清空 Audibooker 的书架、进度和统计吗？\n\n这不会删除你本地的音频文件，但网页里的听书记录会被清空。");
+    const confirmed = window.confirm("确定清空 Audibooker 的书架、进度、时间标记和统计吗？\n\n这不会删除你本地的音频文件，但网页里的听书记录会被清空。");
     if (!confirmed) return;
 
     handlePause();
@@ -1182,7 +1347,7 @@ function App() {
     setState(createEmptyState());
     setSelectedBookId(undefined);
     setSelectedTrackId(undefined);
-    setStatus("已清空网页里的书架、进度和统计。本地音频文件没有被删除。");
+    setStatus("已清空网页里的书架、进度、时间标记和统计。本地音频文件没有被删除。");
     await refreshStorageEstimate();
   };
 
@@ -1412,11 +1577,26 @@ function App() {
       };
     }
 
+    const importedBookmarks = imported.bookmarks.map((bookmark) => {
+      const sourceBook = imported.books.find((book) => book.id === bookmark.bookId);
+      const sourceTrack = sourceBook?.tracks.find((track) => track.id === bookmark.trackId);
+      const targetBook = booksById.get(bookmark.bookId);
+      const targetTrack = sourceTrack && targetBook ? findMatchingTrack(sourceTrack, targetBook) : undefined;
+      return targetTrack ? { ...bookmark, trackId: targetTrack.id } : bookmark;
+    });
+    const bookmarksByKey = new Map(
+      [...current.bookmarks, ...importedBookmarks].map((bookmark) => [
+        JSON.stringify([bookmark.bookId, bookmark.trackId, bookmark.timeSeconds, bookmark.createdAt]),
+        bookmark,
+      ]),
+    );
+
     const nextBooks = Array.from(booksById.values()).sort((a, b) => collator.compare(a.title, b.title));
     return {
       ...current,
       books: nextBooks,
       progress: nextProgress,
+      bookmarks: [...bookmarksByKey.values()],
       stats: nextStats,
       checklist: { ...current.checklist, ...imported.checklist },
       lastBookId: current.lastBookId || imported.lastBookId || nextBooks[0]?.id,
@@ -1446,7 +1626,7 @@ function App() {
       const confirmed =
         mode === "replace"
           ? window.confirm(
-              "覆盖导入会完全替换当前网页里的书架、进度和统计。\n\n它不会删除本地音频文件，但当前网页记录会被导入文件覆盖。\n\n确定覆盖导入吗？",
+              "覆盖导入会完全替换当前网页里的书架、进度、时间标记和统计。\n\n它不会删除本地音频文件，但当前网页记录会被导入文件覆盖。\n\n确定覆盖导入吗？",
             )
           : window.confirm(
               "合并导入会保留当前设备已有书籍，并加入导入文件里的书籍和记录。\n\n同一本书两边进度不同时，会逐本询问保留哪边。\n\n确定合并导入吗？",
@@ -1477,6 +1657,11 @@ function App() {
   const selectedProgress = getTrackProgress(state, selectedBook?.id, selectedTrack?.id);
   const selectedTrackDuration = selectedProgress?.duration || selectedTrack?.duration || 0;
   const selectedTrackTime = selectedTrackDuration ? Math.min(selectedProgress?.currentTime || 0, selectedTrackDuration) : 0;
+  const selectedTrackIndex = selectedBook?.tracks.findIndex((track) => track.id === selectedTrack?.id) ?? -1;
+  const canSeek = Boolean(selectedFile && selectedTrackDuration);
+  const markFeedback = lastBookmark && lastBookmark.trackId === selectedTrack?.id
+    ? `已标记 ${formatClock(lastBookmark.timeSeconds)}`
+    : "";
   const progressPercent = selectedTrackDuration ? Math.min(100, (selectedTrackTime / selectedTrackDuration) * 100) : 0;
   const bookProgress = getBookProgress(state, selectedBook?.id);
   const completedCount = selectedBook
@@ -1518,6 +1703,7 @@ function App() {
           <p className="eyebrow">Audibooker</p>
           <h1>本地有声书播放器</h1>
         </div>
+        <ThemeControl />
       </header>
 
       <main className="content">
@@ -1794,7 +1980,7 @@ function App() {
                       className={active ? "track-row active" : "track-row"}
                       type="button"
                       key={track.id}
-                      onClick={() => selectTrack(selectedBook.id, track.id, false)}
+                      onClick={() => selectTrack(track, { autoplay: Boolean(progress?.completed) })}
                     >
                       <span className="track-index">{`${index + 1}`.padStart(2, "0")}</span>
                       <span className="track-main">
@@ -2035,7 +2221,10 @@ function App() {
           onLoadedMetadata={handleLoadedMetadata}
           onEnded={handleEnded}
           onPlay={() => setIsPlaying(true)}
-          onPause={() => setIsPlaying(false)}
+          onPause={() => {
+            setIsPlaying(false);
+            handleTimeUpdate();
+          }}
           onSeeking={() => {
             seekingRef.current = true;
           }}
@@ -2047,15 +2236,27 @@ function App() {
             }
           }}
         />
-        <button
-          className="player-toggle"
-          type="button"
-          aria-label={isPlayerCollapsed ? "展开播放器" : "收起播放器"}
-          onClick={() => setIsPlayerCollapsed((collapsed) => !collapsed)}
-          title={isPlayerCollapsed ? "展开播放器" : "收起播放器"}
-        >
-          {isPlayerCollapsed ? <ChevronUp size={18} /> : <ChevronDown size={18} />}
-        </button>
+        <div className="player-tools">
+          <button
+            className="player-fullscreen"
+            type="button"
+            aria-label="全屏播放器"
+            aria-haspopup="dialog"
+            onClick={openMobilePlayer}
+            title="全屏播放器"
+          >
+            <Maximize size={20} />
+          </button>
+          <button
+            className="player-toggle"
+            type="button"
+            aria-label={isPlayerCollapsed ? "展开播放器" : "收起播放器"}
+            onClick={() => setIsPlayerCollapsed((collapsed) => !collapsed)}
+            title={isPlayerCollapsed ? "展开播放器" : "收起播放器"}
+          >
+            {isPlayerCollapsed ? <ChevronUp size={18} /> : <ChevronDown size={18} />}
+          </button>
+        </div>
         <div className="player-meta">
           <strong>{selectedTrack?.name || "未选择音频"}</strong>
           <span>
@@ -2063,9 +2264,13 @@ function App() {
           </span>
         </div>
         <div className="player-controls">
-          <button type="button" onClick={() => selectAdjacentTrack(-1)} title="上一章">
-            <SkipBack size={18} />
-          </button>
+          <PreviousTrackButton
+            label="上一章"
+            size={18}
+            disabled={!selectedFile && selectedTrackIndex <= 0}
+            onPrevious={() => selectAdjacentTrack(-1)}
+            onRestart={restartCurrentTrack}
+          />
           <button type="button" onClick={() => seekBy(-15)} title="快退 15 秒">
             <Rewind size={18} />
           </button>
@@ -2113,6 +2318,80 @@ function App() {
           <p className="player-warning">进度还在。重新选择同一本书文件夹后，可以继续播放。</p>
         )}
       </aside>
+
+      <dialog className="mobile-player" ref={mobilePlayerRef} aria-label="全屏播放器" onClose={exitMobileFullscreen}>
+        <div className="mobile-player-screen" ref={mobilePlayerScreenRef}>
+          <div className="mobile-player-mark">
+            <button
+              className="mobile-player-mark-button"
+              type="button"
+              aria-label="标记当前时间点"
+              disabled={!canSeek}
+              onClick={markCurrentTime}
+            >
+              {markFeedback ? <BookmarkCheck aria-hidden="true" /> : <BookmarkPlus aria-hidden="true" />}
+            </button>
+            <button
+              className="mobile-player-exit"
+              type="button"
+              aria-label="退出全屏"
+              autoFocus
+              onClick={() => mobilePlayerRef.current?.close()}
+            >
+              <Minimize size={24} aria-hidden="true" />
+            </button>
+            <span className="mobile-player-mark-feedback" role="status">{markFeedback}</span>
+          </div>
+
+          <div className="mobile-player-seeks" role="group" aria-label="快退和快进">
+            <button type="button" aria-label="快退 15 秒" disabled={!canSeek} onClick={() => seekBy(-15)}>
+              <Rewind aria-hidden="true" />
+            </button>
+            <button type="button" aria-label="快进 15 秒" disabled={!canSeek} onClick={() => seekBy(15)}>
+              <FastForward aria-hidden="true" />
+            </button>
+          </div>
+
+          <div className="mobile-player-bottom">
+            <div className="mobile-player-now">
+              <div className="mobile-player-track">
+                <strong>{selectedTrack?.name || "未选择音频"}</strong>
+                <span>
+                  {selectedFile
+                    ? `${formatClock(selectedTrackTime)} / ${formatClock(selectedTrackDuration)}`
+                    : selectedTrack ? "请先重新连接音频" : "从书架导入音频后即可播放"}
+                </span>
+              </div>
+              <button
+                className="mobile-player-play"
+                type="button"
+                disabled={!selectedFile}
+                aria-label={isPlaying ? "暂停" : "播放"}
+                onClick={isPlaying ? handlePause : handlePlay}
+              >
+                {isPlaying ? <Pause size={23} /> : <Play size={23} />}
+              </button>
+            </div>
+            <div className="mobile-player-chapters" role="group" aria-label="切换音频">
+              <PreviousTrackButton
+                label="上一个"
+                size={34}
+                disabled={!selectedFile && selectedTrackIndex <= 0}
+                onPrevious={() => selectAdjacentTrack(-1)}
+                onRestart={restartCurrentTrack}
+              />
+              <button
+                type="button"
+                aria-label="下一个"
+                disabled={!selectedBook || selectedTrackIndex < 0 || selectedTrackIndex >= selectedBook.tracks.length - 1}
+                onClick={() => selectAdjacentTrack(1)}
+              >
+                <SkipForward size={34} aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+        </div>
+      </dialog>
     </div>
   );
 }
