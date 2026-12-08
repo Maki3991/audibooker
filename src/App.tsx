@@ -21,7 +21,8 @@ import {
   Trash2,
   Upload,
 } from "lucide-react";
-import { type CSSProperties, type ChangeEvent, useEffect, useMemo, useRef, useState } from "react";
+import { type CSSProperties, type ChangeEvent, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import ThemeControl from "./ThemeControl";
 
 type TrackMeta = {
@@ -171,6 +172,10 @@ const loadState = (): SavedState => {
 const saveState = (state: SavedState) => {
   window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
 };
+
+const PROGRESS_REFRESH_MS = 1000;
+const PLAYING_SAVE_MS = 4000;
+const PAUSED_SAVE_MS = 100;
 
 const isObjectRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -610,8 +615,12 @@ function App() {
   const dataInputRef = useRef<HTMLInputElement | null>(null);
   const importModeRef = useRef<"merge" | "replace">("merge");
   const audioSourceRef = useRef<AudioSource | null>(null);
+  const pendingSaveRef = useRef<SavedState | null>(null);
+  const saveTimerRef = useRef<number | null>(null);
   const lastMediaTimeRef = useRef(0);
-  const lastWallTimeRef = useRef(Date.now());
+  const lastWallTimeRef = useRef(0);
+  const lastProgressRefreshRef = useRef(0);
+  const pendingListeningSecondsRef = useRef(0);
   const seekingRef = useRef(false);
   const longPressTimerRef = useRef<ReturnType<typeof window.setTimeout> | null>(null);
   const longPressTriggeredRef = useRef(false);
@@ -624,9 +633,51 @@ function App() {
   const importedTrackCount = Object.keys(sessionFiles).length;
   const reconnectNeeded = Boolean(selectedBook && selectedTrack && !selectedFile);
 
-  useEffect(() => {
-    saveState(state);
+  const flushStateSave = () => {
+    if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = null;
+    if (!pendingSaveRef.current) return;
+    saveState(pendingSaveRef.current);
+    pendingSaveRef.current = null;
+  };
+
+  const scheduleStateSave = (delay: number) => {
+    if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = window.setTimeout(flushStateSave, delay);
+  };
+
+  useLayoutEffect(() => {
+    pendingSaveRef.current = state;
   }, [state]);
+
+  useEffect(() => {
+    if (!pendingSaveRef.current || (isPlaying && saveTimerRef.current !== null)) return;
+    scheduleStateSave(isPlaying ? PLAYING_SAVE_MS : PAUSED_SAVE_MS);
+  }, [state, isPlaying]);
+
+  useEffect(() => {
+    if (pendingSaveRef.current) scheduleStateSave(PAUSED_SAVE_MS);
+  }, [state.books, state.bookmarks]);
+
+  const saveOnPageExit = useEffectEvent(() => {
+    flushSync(() => handleTimeUpdate(true));
+    flushStateSave();
+  });
+
+  useEffect(() => {
+    const onPageHidden = () => {
+      if (document.visibilityState === "hidden") saveOnPageExit();
+    };
+    const onPageHide = () => saveOnPageExit();
+    document.addEventListener("visibilitychange", onPageHidden);
+    window.addEventListener("pagehide", onPageHide);
+    return () => {
+      document.removeEventListener("visibilitychange", onPageHidden);
+      window.removeEventListener("pagehide", onPageHide);
+      if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     if (!lastBookmark) return;
@@ -679,6 +730,7 @@ function App() {
     } else if (audioSourceRef.current) {
       URL.revokeObjectURL(audioSourceRef.current.url);
       audioSourceRef.current = null;
+      pendingListeningSecondsRef.current = 0;
       audioRef.current?.removeAttribute("src");
       audioRef.current?.load();
       setIsPlaying(false);
@@ -993,25 +1045,30 @@ function App() {
   const updateProgress = (currentTime: number, duration?: number, completed = false) => {
     if (!selectedBook || !selectedTrack) return;
     const updatedAt = new Date().toISOString();
-    setStateWith((current) => ({
-      ...current,
-      lastBookId: selectedBook.id,
-      progress: {
-        ...current.progress,
-        [selectedBook.id]: {
-          currentTrackId: selectedTrack.id,
-          tracks: {
-            ...(current.progress[selectedBook.id]?.tracks || {}),
-            [selectedTrack.id]: {
-              currentTime,
-              duration,
-              completed,
-              updatedAt,
+    setStateWith((current) => {
+      const bookProgress = current.progress[selectedBook.id];
+      const trackProgress = bookProgress?.tracks[selectedTrack.id];
+      if (
+        trackProgress?.currentTime === currentTime && trackProgress.duration === duration &&
+        Boolean(trackProgress.completed) === completed && bookProgress?.currentTrackId === selectedTrack.id &&
+        current.lastBookId === selectedBook.id
+      ) return current;
+
+      return {
+        ...current,
+        lastBookId: selectedBook.id,
+        progress: {
+          ...current.progress,
+          [selectedBook.id]: {
+            currentTrackId: selectedTrack.id,
+            tracks: {
+              ...bookProgress?.tracks,
+              [selectedTrack.id]: { currentTime, duration, completed, updatedAt },
             },
           },
         },
-      },
-    }));
+      };
+    });
   };
 
   const addListeningSeconds = (seconds: number) => {
@@ -1068,8 +1125,9 @@ function App() {
     setIsPlaying(false);
     audio.playbackRate = state.playbackRate;
     audio.currentTime = Number.isFinite(startTime) ? Math.max(0, startTime) : 0;
-    lastMediaTimeRef.current = audio.currentTime;
-    lastWallTimeRef.current = Date.now();
+    resetListeningSample(audio);
+    lastProgressRefreshRef.current = 0;
+    pendingListeningSecondsRef.current = 0;
     seekingRef.current = false;
     if (previous) URL.revokeObjectURL(previous.url);
     setStatus(`已载入：${track.name}`);
@@ -1085,25 +1143,39 @@ function App() {
     return audio;
   };
 
-  const handleTimeUpdate = () => {
+  const resetListeningSample = (audio: HTMLAudioElement, now = performance.now()) => {
+    lastMediaTimeRef.current = audio.currentTime;
+    lastWallTimeRef.current = now;
+  };
+
+  const sampleListeningTime = (audio: HTMLAudioElement, now: number, wasPlaying = false) => {
+    if ((!audio.paused || wasPlaying) && !audio.seeking && !seekingRef.current) {
+      const mediaDelta = audio.currentTime - lastMediaTimeRef.current;
+      const wallDelta = (now - lastWallTimeRef.current) / 1000;
+      const listened = Math.min(wallDelta, mediaDelta / Math.max(audio.playbackRate, 0.1));
+      if (listened > 0 && listened < 120) pendingListeningSecondsRef.current += listened;
+    }
+    resetListeningSample(audio, now);
+  };
+
+  const handleTimeUpdate = (force = false, wasPlaying = false) => {
     const audio = getCurrentAudio();
     if (!audio || !selectedTrack) return;
 
-    const currentTime = audio.currentTime;
-    const duration = Number.isFinite(audio.duration) ? audio.duration : selectedTrack.duration;
-    const progress = getTrackProgress(state, selectedBook?.id, selectedTrack.id);
-    if (!audio.paused || !progress?.completed) updateProgress(currentTime, duration);
+    const now = performance.now();
+    sampleListeningTime(audio, now, wasPlaying);
+    if (!force && (audio.paused || audio.seeking || now - lastProgressRefreshRef.current < PROGRESS_REFRESH_MS)) return;
 
-    if (!audio.paused && !seekingRef.current) {
-      const now = Date.now();
-      const mediaDelta = currentTime - lastMediaTimeRef.current;
-      const wallDelta = (now - lastWallTimeRef.current) / 1000;
-      const listened = Math.max(0, Math.min(wallDelta, mediaDelta / Math.max(audio.playbackRate, 0.1)));
-      if (listened > 0.25 && listened < 120) addListeningSeconds(listened);
-      lastWallTimeRef.current = now;
+    lastProgressRefreshRef.current = now;
+    const progress = getTrackProgress(state, selectedBook?.id, selectedTrack.id);
+    if (!audio.ended && (!audio.paused || !progress?.completed)) {
+      const duration = Number.isFinite(audio.duration) ? audio.duration : selectedTrack.duration;
+      updateProgress(audio.currentTime, duration);
     }
 
-    lastMediaTimeRef.current = currentTime;
+    const listened = pendingListeningSecondsRef.current;
+    pendingListeningSecondsRef.current = 0;
+    if (listened > 0) addListeningSeconds(listened);
   };
 
   const handleLoadedMetadata = () => {
@@ -1133,8 +1205,7 @@ function App() {
       return;
     }
     try {
-      lastMediaTimeRef.current = audio.currentTime;
-      lastWallTimeRef.current = Date.now();
+      resetListeningSample(audio);
       await audio.play();
       setStateWith((current) => ({ ...current, checklist: { ...current.checklist, play: true } }));
     } catch (error) {
@@ -1149,10 +1220,28 @@ function App() {
     setIsPlaying(false);
   };
 
+  const togglePlayback = () => {
+    if (audioRef.current?.paused === false) handlePause();
+    else void handlePlay();
+  };
+
+  const seekTo = (audio: HTMLAudioElement, time: number) => {
+    const duration = Number.isFinite(audio.duration) ? audio.duration : selectedTrack?.duration;
+    const target = Math.max(0, Math.min(duration ?? Infinity, time));
+    if (!Number.isFinite(target) || target === audio.currentTime) return;
+
+    const now = performance.now();
+    sampleListeningTime(audio, now);
+    audio.currentTime = target;
+    seekingRef.current = audio.seeking;
+    resetListeningSample(audio, now);
+    lastProgressRefreshRef.current = now;
+    updateProgress(audio.currentTime, duration);
+  };
+
   const seekBy = (seconds: number) => {
-    const audio = audioRef.current;
-    if (!audio) return;
-    audio.currentTime = Math.max(0, Math.min(audio.duration || Infinity, audio.currentTime + seconds));
+    const audio = getCurrentAudio();
+    if (audio) seekTo(audio, audio.currentTime + seconds);
   };
 
   const openMobilePlayer = () => {
@@ -1193,7 +1282,7 @@ function App() {
     const progress = getTrackProgress(state, bookId, track.id);
     const restart = Boolean(file && (fromStart || (autoplay && progress?.completed)));
     const isCurrentTrack = selectedTrack?.id === track.id;
-    if (!isCurrentTrack && !getCurrentAudio()?.ended) handleTimeUpdate();
+    if (!isCurrentTrack && !getCurrentAudio()?.ended) handleTimeUpdate(true);
 
     setSelectedBookId(bookId);
     setSelectedTrackId(track.id);
@@ -1237,6 +1326,7 @@ function App() {
   const handleEnded = () => {
     const audio = getCurrentAudio();
     if (!audio?.ended || !selectedBook || !selectedTrack) return;
+    handleTimeUpdate(true, true);
     updateProgress(audio.duration || audio.currentTime, audio.duration, true);
     const index = selectedBook.tracks.findIndex((track) => track.id === selectedTrack.id);
     const nextTrack = selectedBook.tracks[index + 1];
@@ -1249,7 +1339,11 @@ function App() {
   };
 
   const setPlaybackRate = (rate: number) => {
-    if (audioRef.current) audioRef.current.playbackRate = rate;
+    const audio = getCurrentAudio();
+    if (audio) {
+      sampleListeningTime(audio, performance.now());
+      audio.playbackRate = rate;
+    }
     setStateWith((current) => ({ ...current, playbackRate: rate }));
   };
 
@@ -1341,8 +1435,9 @@ function App() {
     if (!confirmed) return;
 
     handlePause();
-    window.localStorage.removeItem(STORAGE_KEY);
     await clearDirectoryHandle().catch(() => undefined);
+    pendingSaveRef.current = null;
+    window.localStorage.removeItem(STORAGE_KEY);
     setSessionFiles({});
     setState(createEmptyState());
     setSelectedBookId(undefined);
@@ -1352,31 +1447,13 @@ function App() {
   };
 
   const handleProgressChange = (event: ChangeEvent<HTMLInputElement>) => {
-    const nextTime = Number(event.target.value);
-    if (!Number.isFinite(nextTime)) return;
-
-    const audio = audioRef.current;
-    const duration = audio && Number.isFinite(audio.duration)
-      ? audio.duration
-      : selectedProgress?.duration || selectedTrack?.duration;
-
-    if (audio) {
-      audio.currentTime = nextTime;
-      lastMediaTimeRef.current = nextTime;
-      lastWallTimeRef.current = Date.now();
-    }
-    updateProgress(nextTime, duration);
+    const audio = getCurrentAudio();
+    if (audio) seekTo(audio, Number(event.target.value));
   };
 
   const buildMarkdown = () => {
     const day = todayKey();
     const sortedDays = Object.keys(state.stats).sort();
-    const bookTotals = new Map<string, number>();
-    for (const dayStats of Object.values(state.stats)) {
-      for (const [bookId, book] of Object.entries(dayStats.books)) {
-        bookTotals.set(bookId, (bookTotals.get(bookId) || 0) + book.seconds);
-      }
-    }
     const lines: string[] = [];
     lines.push("# Audibooker 听书记录");
     lines.push("");
@@ -1386,7 +1463,7 @@ function App() {
     lines.push("");
     lines.push(`- 书籍数量：${state.books.length}`);
     lines.push(`- 记录天数：${sortedDays.length}`);
-    lines.push(`- 全部累计：${formatDurationText(Object.values(state.stats).reduce((total, item) => total + item.seconds, 0))}`);
+    lines.push(`- 全部累计：${formatDurationText(allTimeSeconds)}`);
     lines.push("");
     lines.push("## 今日");
     lines.push("");
@@ -1442,7 +1519,7 @@ function App() {
         lines.push("- 当前音频：无");
       }
       lines.push(`- 音频数量：${book.tracks.length}`);
-      lines.push(`- 累计听书：${formatDurationText(bookTotals.get(book.id) || 0)}`);
+      lines.push(`- 累计听书：${formatDurationText(bookSeconds.get(book.id) || 0)}`);
       lines.push("");
     }
 
@@ -1650,10 +1727,19 @@ function App() {
     }
   };
 
-  const getBookTotalSeconds = (bookId: string) =>
-    Object.values(state.stats).reduce((total, day) => total + (day.books[bookId]?.seconds || 0), 0);
-
-  const allTimeSeconds = Object.values(state.stats).reduce((total, day) => total + day.seconds, 0);
+  const { allTimeSeconds, bookSeconds, recordedDays } = useMemo(() => {
+    const bookSeconds = new Map<string, number>();
+    let allTimeSeconds = 0;
+    let recordedDays = 0;
+    for (const day of Object.values(state.stats)) {
+      allTimeSeconds += day.seconds;
+      if (day.seconds > 0) recordedDays++;
+      for (const [bookId, book] of Object.entries(day.books)) {
+        bookSeconds.set(bookId, (bookSeconds.get(bookId) || 0) + book.seconds);
+      }
+    }
+    return { allTimeSeconds, bookSeconds, recordedDays };
+  }, [state.stats]);
   const selectedProgress = getTrackProgress(state, selectedBook?.id, selectedTrack?.id);
   const selectedTrackDuration = selectedProgress?.duration || selectedTrack?.duration || 0;
   const selectedTrackTime = selectedTrackDuration ? Math.min(selectedProgress?.currentTime || 0, selectedTrackDuration) : 0;
@@ -1667,14 +1753,13 @@ function App() {
   const completedCount = selectedBook
     ? selectedBook.tracks.filter((track) => state.progress[selectedBook.id]?.tracks[track.id]?.completed).length
     : 0;
-  const recordedDays = Object.values(state.stats).filter((day) => day.seconds > 0).length;
-  const bookTotals = books
+  const bookTotals = activePanel === "stats" ? books
     .map((book) => ({
       id: book.id,
       title: book.title,
-      seconds: getBookTotalSeconds(book.id),
+      seconds: bookSeconds.get(book.id) || 0,
     }))
-    .sort((a, b) => b.seconds - a.seconds || collator.compare(a.title, b.title));
+    .sort((a, b) => b.seconds - a.seconds || collator.compare(a.title, b.title)) : [];
   const statsYearOptions = useMemo(() => {
     const currentYear = Math.max(APP_START_YEAR, new Date().getFullYear());
     const yearsWithStats = Object.keys(state.stats)
@@ -1684,7 +1769,7 @@ function App() {
     return Array.from({ length: lastYear - APP_START_YEAR + 1 }, (_, index) => APP_START_YEAR + index);
   }, [state.stats]);
   const statsYear = selectedStatsYear;
-  const yearCalendar = getYearCalendar(statsYear);
+  const yearCalendar = useMemo(() => getYearCalendar(statsYear), [statsYear]);
   const yearSeconds = Object.entries(state.stats).reduce(
     (total, [day, stats]) => (day.startsWith(`${statsYear}-`) ? total + stats.seconds : total),
     0,
@@ -1932,7 +2017,7 @@ function App() {
                         <strong>{book.title}</strong>
                         <small>
                           {track ? `上次：${track.name}` : `${book.tracks.length} 个音频`}
-                          {` · 累计 ${formatDurationText(getBookTotalSeconds(book.id))}`}
+                          {` · 累计 ${formatDurationText(bookSeconds.get(book.id) || 0)}`}
                         </small>
                       </span>
                     </button>
@@ -2217,23 +2302,23 @@ function App() {
       <aside className={isPlayerCollapsed ? "player collapsed" : "player"}>
         <audio
           ref={audioRef}
-          onTimeUpdate={handleTimeUpdate}
+          onTimeUpdate={() => handleTimeUpdate()}
           onLoadedMetadata={handleLoadedMetadata}
           onEnded={handleEnded}
           onPlay={() => setIsPlaying(true)}
           onPause={() => {
-            setIsPlaying(false);
-            handleTimeUpdate();
+            setIsPlaying(audioRef.current?.paused === false);
+            handleTimeUpdate(true, true);
           }}
           onSeeking={() => {
             seekingRef.current = true;
           }}
           onSeeked={() => {
+            const audio = getCurrentAudio();
+            if (!audio || audio.seeking) return;
             seekingRef.current = false;
-            if (audioRef.current) {
-              lastMediaTimeRef.current = audioRef.current.currentTime;
-              lastWallTimeRef.current = Date.now();
-            }
+            resetListeningSample(audio);
+            handleTimeUpdate(true);
           }}
         />
         <div className="player-tools">
@@ -2274,7 +2359,7 @@ function App() {
           <button type="button" onClick={() => seekBy(-15)} title="快退 15 秒">
             <Rewind size={18} />
           </button>
-          <button className="play-button" type="button" onClick={isPlaying ? handlePause : handlePlay} title="播放/暂停">
+          <button className="play-button" type="button" onClick={togglePlayback} title="播放/暂停">
             {isPlaying ? <Pause size={21} /> : <Play size={21} />}
           </button>
           <button type="button" onClick={() => seekBy(15)} title="快进 15 秒">
@@ -2367,7 +2452,7 @@ function App() {
                 type="button"
                 disabled={!selectedFile}
                 aria-label={isPlaying ? "暂停" : "播放"}
-                onClick={isPlaying ? handlePause : handlePlay}
+                onClick={togglePlayback}
               >
                 {isPlaying ? <Pause size={23} /> : <Play size={23} />}
               </button>

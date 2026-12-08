@@ -1055,6 +1055,7 @@ h2 {
   height: 42px;
   min-height: 42px;
   padding: 0;
+  touch-action: manipulation;
   width: 42px;
 }
 
