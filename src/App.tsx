@@ -24,6 +24,7 @@ import {
 import { type CSSProperties, type ChangeEvent, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import ThemeControl from "./ThemeControl";
+import VolumeControl from "./VolumeControl";
 
 type TrackMeta = {
   id: string;
@@ -2406,6 +2407,7 @@ function App() {
 
       <dialog className="mobile-player" ref={mobilePlayerRef} aria-label="全屏播放器" onClose={exitMobileFullscreen}>
         <div className="mobile-player-screen" ref={mobilePlayerScreenRef}>
+          <VolumeControl audioRef={audioRef} />
           <div className="mobile-player-mark">
             <button
               className="mobile-player-mark-button"
@@ -2454,7 +2456,7 @@ function App() {
                 aria-label={isPlaying ? "暂停" : "播放"}
                 onClick={togglePlayback}
               >
-                {isPlaying ? <Pause size={23} /> : <Play size={23} />}
+                {isPlaying ? <Pause size={34} /> : <Play size={34} />}
               </button>
             </div>
             <div className="mobile-player-chapters" role="group" aria-label="切换音频">
